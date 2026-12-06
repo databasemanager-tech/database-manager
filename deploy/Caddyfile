@@ -1,0 +1,7 @@
+# Caddy in front of DB Manager (docker compose --profile https up -d).
+# DBM_DOMAIN unset: https://localhost with Caddy's own local certificate authority.
+# A public domain gets a Let's Encrypt certificate; ports 80 and 443 must be reachable.
+{$DBM_DOMAIN:localhost} {
+	encode zstd gzip
+	reverse_proxy server:8080
+}

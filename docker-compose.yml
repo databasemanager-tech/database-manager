@@ -1,0 +1,92 @@
+services:
+  db:
+    image: postgres:19-alpine
+    environment:
+      POSTGRES_USER: dbm
+      POSTGRES_DB: dbm
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    ports:
+      - "127.0.0.1:5433:5432" # for local development
+    volumes:
+      - db:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "dbm", "-h", "127.0.0.1"]
+      interval: 5s
+      retries: 10
+    restart: unless-stopped
+
+  server:
+    build: { context: ., target: server, args: { FEATURES: "" } }
+    environment:
+      # The password must be URL safe (the example uses hex).
+      DATABASE_URL: postgres://dbm:${POSTGRES_PASSWORD}@db:5432/dbm
+      DBM_COOKIE_SECURE: ${DBM_COOKIE_SECURE:-true}
+      DBM_PRIVATE_WEBHOOKS: ${DBM_PRIVATE_WEBHOOKS:-true}
+      DBM_SMTP_URL: ${DBM_SMTP_URL:-}
+      DBM_SMTP_FROM: ${DBM_SMTP_FROM:-}
+      DBM_PUBLIC_URL: ${DBM_PUBLIC_URL:-}
+      # Encrypts sensitive values in the database. Back it up: without it they are lost.
+      DBM_MASTER_KEY: ${DBM_MASTER_KEY:?set DBM_MASTER_KEY in .env}
+      # Encrypt API bodies on top of TLS: on or off.
+      DBM_E2EE: ${DBM_E2EE:-on}
+      # Optional second age public key; its private key stays offline.
+      DBM_BACKUP_EXTRA_RECIPIENT: ${DBM_BACKUP_EXTRA_RECIPIENT:-}
+      # true only when requests arrive through the proxy below.
+      DBM_TRUST_PROXY: ${DBM_TRUST_PROXY:-false}
+      DBM_PROXY_HOST: ${DBM_PROXY_HOST:-caddy}
+      DBM_TURNSTILE_SITE_KEY: ${DBM_TURNSTILE_SITE_KEY:-}
+      DBM_TURNSTILE_SECRET_KEY: ${DBM_TURNSTILE_SECRET_KEY:-}
+      DBM_TURNSTILE_HOSTNAMES: ${DBM_TURNSTILE_HOSTNAMES:-}
+    ports:
+      # Local only. Put a TLS reverse proxy in front before exposing it.
+      - "127.0.0.1:8080:8080"
+    depends_on:
+      db: { condition: service_healthy }
+    restart: unless-stopped
+
+  agent:
+    profiles: [agent] # start after creating a token on the Agents page
+    build: { context: ., target: agent }
+    environment:
+      DBM_SERVER_URL: http://server:8080
+      DBM_ALLOW_INSECURE: "true" # private compose network only
+      DBM_ENROLL_TOKEN: ${DBM_ENROLL_TOKEN:-}
+      # After revoking the agent on the Agents page: its one-time token.
+      DBM_RELINK_TOKEN: ${DBM_RELINK_TOKEN:-}
+      DBM_SERVER_FINGERPRINT: ${DBM_SERVER_FINGERPRINT:-}
+      DBM_ALLOW_UNSIGNED_RESTORE: ${DBM_ALLOW_UNSIGNED_RESTORE:-false}
+      DBM_SQLITE_ROOT: /sqlite
+      DBM_PGDATA_ROOT: /pgdata
+    extra_hosts:
+      - "host.docker.internal:host-gateway" # Linux has no such name by itself
+    volumes:
+      - agent:/data
+      # SQLite files the agent may back up and restore; a host folder or the named volume.
+      - ${DBM_SQLITE_DIR:-sqlite}:/sqlite
+      # PostgreSQL cluster restores are written here as data directories.
+      - ${DBM_PGDATA_DIR:-pgdata}:/pgdata
+    depends_on: [server]
+    restart: on-failure
+
+  caddy:
+    profiles: [https] # see deploy/Caddyfile
+    image: caddy:2
+    environment:
+      DBM_DOMAIN: ${DBM_DOMAIN:-localhost}
+    ports:
+      # Local only by default; set DBM_HTTPS_BIND=0.0.0.0 to serve the network.
+      - "${DBM_HTTPS_BIND:-127.0.0.1}:${DBM_HTTP_PORT:-80}:80"
+      - "${DBM_HTTPS_BIND:-127.0.0.1}:${DBM_HTTPS_PORT:-443}:443"
+      - "${DBM_HTTPS_BIND:-127.0.0.1}:${DBM_HTTPS_PORT:-443}:443/udp"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy:/data
+    depends_on: [server]
+    restart: unless-stopped
+
+volumes:
+  db:
+  agent:
+  sqlite:
+  pgdata:
+  caddy:

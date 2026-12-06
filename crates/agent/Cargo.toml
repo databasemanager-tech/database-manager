@@ -1,0 +1,33 @@
+[package]
+name = "dbm-agent"
+version = "0.3.0"
+edition = "2024"
+
+[dependencies]
+age = "0.12.1"
+bzip2 = "0.6.1"
+dbm-shared = { version = "0.3.0", path = "../shared" }
+flate2 = "1.1.11"
+futures-util = "0.3.34"
+hkdf = "0.13"
+hmac = "0.13"
+liblzma = "0.4.9"
+lz4_flex = "0.14.2"
+mongodb = { version = "3.10.2", default-features = false, features = ["compat-3-0-0", "rustls-tls-aws-lc", "sync"] }
+jiff = { version = "0.2.46", default-features = false, features = ["std"] }
+opendal = { version = "0.59.5", default-features = false, features = ["services-s3", "services-ftp", "blocking", "executors-tokio", "http-transport-reqwest"] }
+redis = { version = "1", default-features = false, features = ["tls-rustls", "tls-rustls-insecure"] }
+reqwest = { version = "0.13.5", features = ["json"] }
+russh-sftp = "4"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+rustls-native-certs = "0.8"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.154", features = ["raw_value"] }
+sha2 = "0.11.2"
+suppaftp = { version = "10.0.2", default-features = false, features = ["tokio-rustls-ring"] }
+tempfile = "3.27.0"
+tokio = { version = "1.54.1", features = ["rt", "macros", "signal", "time", "sync", "io-util", "process"] }
+tracing = "0.1.44"
+tracing-subscriber = "0.3.23"
+uuid = { version = "1.29.3", features = ["v4"] }
+zstd = "0.14.5"

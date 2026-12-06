@@ -1,0 +1,62 @@
+# Builds the server and agent images and publishes them to ghcr.io when a version tag is pushed.
+name: images
+
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        target: [server, agent]
+        arch: [amd64, arm64]
+    # Native runners: compiling Rust under emulation takes far too long.
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      # The hosted service publishes only its server; agents come from the self-hosted repository.
+      - if: matrix.target == 'server' || !endsWith(github.repository, '-cloud')
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          target: ${{ matrix.target }}
+          build-args: FEATURES=${{ endsWith(github.repository, '-cloud') && 'dbm-server/cloud' || '' }}
+          push: true
+          provenance: false
+          tags: ghcr.io/${{ github.repository }}-${{ matrix.target }}:${{ github.ref_name }}-${{ matrix.arch }}
+          labels: org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+
+  # One tag that works on both architectures: v1.2.3 becomes :1.2.3 and :latest.
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        target: [server, agent]
+    steps:
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - if: matrix.target == 'server' || !endsWith(github.repository, '-cloud')
+        env:
+          IMAGE: ghcr.io/${{ github.repository }}-${{ matrix.target }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          tags=(--tag "$IMAGE:${TAG#v}")
+          # A pre-release such as v1.0.0-rc1 does not move latest.
+          [[ $TAG == *-* ]] || tags+=(--tag "$IMAGE:latest")
+          docker buildx imagetools create "${tags[@]}" "$IMAGE:$TAG-amd64" "$IMAGE:$TAG-arm64"
