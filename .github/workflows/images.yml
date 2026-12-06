@@ -14,7 +14,8 @@ jobs:
     strategy:
       matrix:
         target: [server, agent]
-        arch: [amd64, arm64]
+        # The hosted service runs on amd64 only; arm64 runners are not free on a private repository.
+        arch: ${{ fromJSON(endsWith(github.repository, '-cloud') && '["amd64"]' || '["amd64", "arm64"]') }}
     # Native runners: compiling Rust under emulation takes far too long.
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     steps:
@@ -55,8 +56,11 @@ jobs:
         env:
           IMAGE: ghcr.io/${{ github.repository }}-${{ matrix.target }}
           TAG: ${{ github.ref_name }}
+          ARCHES: ${{ endsWith(github.repository, '-cloud') && 'amd64' || 'amd64 arm64' }}
         run: |
           tags=(--tag "$IMAGE:${TAG#v}")
           # A pre-release such as v1.0.0-rc1 does not move latest.
           [[ $TAG == *-* ]] || tags+=(--tag "$IMAGE:latest")
-          docker buildx imagetools create "${tags[@]}" "$IMAGE:$TAG-amd64" "$IMAGE:$TAG-arm64"
+          sources=()
+          for arch in $ARCHES; do sources+=("$IMAGE:$TAG-$arch"); done
+          docker buildx imagetools create "${tags[@]}" "${sources[@]}"
