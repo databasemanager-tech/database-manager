@@ -350,8 +350,16 @@
 			visibility: hidden;
 		}
 		.invoice,
-		.invoice * {
+		.invoice *,
+		.printable,
+		.printable * {
 			visibility: visible;
+		}
+		/* The page has no margin (see @page), so the report brings its own. */
+		.printable {
+			position: absolute;
+			inset: 0 0 auto 0;
+			padding: 12mm;
 		}
 		.invoice {
 			position: absolute;

@@ -225,6 +225,7 @@ pub fn app(state: AppState) -> Router {
         .route("/schedule/preview", get(schedule::preview))
         .route("/dashboard", get(dashboard::get))
         .route("/reports/recovery", get(reports::recovery))
+        .route("/reports/recovery/{id}/targets", put(reports::set_targets))
         .route(
             "/notification-channels",
             get(notify::list).post(notify::create),

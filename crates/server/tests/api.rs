@@ -7683,4 +7683,37 @@ async fn the_recovery_report_reads_the_gaps_between_backups_and_the_restore_time
     )
     .await;
     assert!((short.body[0]["rpo_secs"].as_i64().unwrap() as f64 / 3600.0 - 9.0).abs() < 0.01);
+
+    // Targets: set, shown, refused when out of range or unknown, removed with nulls.
+    let path = format!("/api/reports/recovery/{backup}/targets");
+    let put = |body: Value| call(&app, "PUT", &path, Some(&cookie), Some(body));
+    let anonymous = call(&app, "PUT", &path, None, Some(json!({}))).await;
+    assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
+    let bad = put(json!({ "rpo_mins": 0 })).await;
+    assert_eq!(bad.body["error"], "target");
+    let set = put(json!({ "rpo_mins": 60, "rto_mins": 15 })).await;
+    assert_eq!(set.status, StatusCode::NO_CONTENT);
+    let read = || {
+        call(
+            &app,
+            "GET",
+            "/api/reports/recovery?export=true",
+            Some(&cookie),
+            None,
+        )
+    };
+    let with = read().await;
+    assert_eq!(with.body[0]["rpo_target_mins"], 60);
+    assert_eq!(with.body[0]["rto_target_mins"], 15);
+    put(json!({ "rpo_mins": null, "rto_mins": null })).await;
+    assert!(read().await.body[0]["rpo_target_mins"].is_null());
+    let exports: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_logs WHERE action = 'download'")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(exports, 2);
+    let missing = format!("/api/reports/recovery/{}/targets", uuid::Uuid::new_v4());
+    let missing = call(&app, "PUT", &missing, Some(&cookie), Some(json!({}))).await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
 }

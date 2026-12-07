@@ -3,17 +3,21 @@
 
 use axum::{
     Json,
-    extract::{Query, State},
+    extract::{Path, Query, State},
+    http::StatusCode,
 };
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::{AppState, Error, auth::Auth};
+use crate::{AppState, Error, audit, auth::Auth, auth::Ip};
 
 #[derive(Deserialize)]
 pub struct Window {
     days: Option<i32>,
+    /// The page is about to save these rows to a file.
+    #[serde(default)]
+    export: bool,
 }
 
 #[derive(Serialize, sqlx::FromRow)]
@@ -39,11 +43,14 @@ pub struct Entry {
     #[serde(with = "time::serde::rfc3339::option")]
     restore_tested_at: Option<OffsetDateTime>,
     restore_test_ok: Option<bool>,
+    rpo_target_mins: Option<i32>,
+    rto_target_mins: Option<i32>,
 }
 
 pub async fn recovery(
     State(app): State<AppState>,
     Auth(me): Auth,
+    Ip(ip): Ip,
     Query(window): Query<Window>,
 ) -> Result<Json<Vec<Entry>>, Error> {
     let days = window.days.unwrap_or(30);
@@ -59,7 +66,8 @@ pub async fn recovery(
                 COALESCE(g.n, 0) AS backups,
                 COALESCE(r.n, 0) AS restores, r.last_secs AS last_restore_secs,
                 r.avg_secs AS avg_restore_secs, r.max_secs AS max_restore_secs,
-                b.restore_test, b.restore_tested_at, b.restore_test_ok
+                b.restore_test, b.restore_tested_at, b.restore_test_ok,
+                b.rpo_target_mins, b.rto_target_mins
          FROM backup_configs b
          JOIN database_servers s ON s.id = b.server_id
          LEFT JOIN LATERAL (SELECT max(created_at) AS at FROM snapshots WHERE backup_config_id = b.id) last ON true
@@ -84,5 +92,44 @@ pub async fn recovery(
     .bind(days)
     .fetch_all(&app.db)
     .await?;
+    if window.export {
+        let target = format!("recovery report, {days} days");
+        audit::record(&app.db, Some(&me), "download", &target, &ip, true).await?;
+    }
     Ok(Json(rows))
+}
+
+#[derive(Deserialize)]
+pub struct Targets {
+    rpo_mins: Option<i32>,
+    rto_mins: Option<i32>,
+}
+
+/// Sets, changes or (with nulls) removes an entry's targets.
+pub async fn set_targets(
+    State(app): State<AppState>,
+    Auth(me): Auth,
+    Ip(ip): Ip,
+    Path(id): Path<Uuid>,
+    Json(body): Json<Targets>,
+) -> Result<StatusCode, Error> {
+    me.require_operator()?;
+    let valid = |v: Option<i32>| v.is_none_or(|m| (1..=525_600).contains(&m));
+    if !valid(body.rpo_mins) || !valid(body.rto_mins) {
+        return Err(Error::Invalid("target"));
+    }
+    let name: String = sqlx::query_scalar(
+        "UPDATE backup_configs SET rpo_target_mins = $3, rto_target_mins = $4
+         WHERE id = $1 AND tenant_id = $2 RETURNING name",
+    )
+    .bind(id)
+    .bind(me.tenant_id)
+    .bind(body.rpo_mins)
+    .bind(body.rto_mins)
+    .fetch_optional(&app.db)
+    .await?
+    .ok_or(Error::NotFound)?;
+    let target = format!("recovery targets of backup {name}");
+    audit::record(&app.db, Some(&me), "update", &target, &ip, true).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
