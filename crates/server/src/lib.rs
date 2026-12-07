@@ -15,6 +15,7 @@ mod notify;
 mod plan;
 mod prune;
 mod recover;
+mod reports;
 mod resources;
 mod rotate;
 mod schedule;
@@ -223,6 +224,7 @@ pub fn app(state: AppState) -> Router {
         .route("/downloads/{job}", get(snapshots::download_link))
         .route("/schedule/preview", get(schedule::preview))
         .route("/dashboard", get(dashboard::get))
+        .route("/reports/recovery", get(reports::recovery))
         .route(
             "/notification-channels",
             get(notify::list).post(notify::create),

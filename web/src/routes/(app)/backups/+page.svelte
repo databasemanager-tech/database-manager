@@ -86,6 +86,7 @@
 	{#snippet cell(b, i)}
 		{#if i === 0}<strong>{b.name}</strong>
 			{#if b.base}<span class="block text-xs text-dim">{t('type.incremental')} · {b.base}</span>{/if}
+			{#if b.restore_test}<span class="block text-xs {b.restore_test_ok === false ? 'font-medium text-bad' : 'text-dim'}">{b.restore_tested_at ? t(b.restore_test_ok ? 'backups.restoreTestOk' : 'backups.restoreTestFailed', { time: dateTime(b.restore_tested_at) }) : t('backups.restoreTestPending')}</span>{/if}
 			{#if b.restarts >= 3}<span class="block text-xs font-medium text-warn">{t('backups.restarts', { n: b.restarts })}</span>{/if}
 		{:else if i === 1}{b.server} / {b.database_name}
 		{:else if i === 2}{b.destination}

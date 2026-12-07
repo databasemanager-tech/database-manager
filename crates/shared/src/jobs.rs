@@ -271,6 +271,9 @@ pub enum Task {
         /// Stop replaying here (`YYYY-MM-DD HH:MM:SS`, UTC).
         #[serde(default)]
         until: Option<String>,
+        /// A restore test: drop the database again once the restore has worked.
+        #[serde(default)]
+        scratch: bool,
     },
     TestDatabase {
         database: Sealed,

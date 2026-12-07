@@ -36,6 +36,7 @@ pub async fn round(app: &AppState) {
     report("checking agents", agents(app).await);
     report("checking missed backups", missed(app).await);
     report("verifying stored backups", verify(app).await);
+    report("starting restore tests", restore_tests(app).await);
     report("sending alerts", notify::send_pending(app).await);
 }
 
@@ -186,6 +187,65 @@ async fn verify(app: &AppState) -> Result<(), Error> {
         };
         if let Err(error) = crate::tenant::run_as(tenant, jobs::enqueue(&app.db, job)).await {
             tracing::warn!("backup check not started: {}", error.detail());
+        }
+    }
+    Ok(())
+}
+
+/// First agent version that drops a restore test's scratch database. An older one would
+/// restore into it, report success and leave it behind, so its tests wait for an upgrade.
+/// Versions that are not `x.y.z` have no order and are let through, as on the Agents page.
+const SCRATCH_AGENT: &str = "ARRAY[0,4,3]";
+
+/// Entries that ask for it get their newest backup restored into a scratch database once a week
+/// (a failed test is tried again after a day). One test per team at a time. The agent drops
+/// the database again; a failure raises the usual restore alert.
+async fn restore_tests(app: &AppState) -> Result<(), Error> {
+    type Due = (Uuid, Uuid, Uuid, Uuid, Uuid, Uuid, String, String, String);
+    let due: Vec<Due> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT DISTINCT ON (c.tenant_id) c.id, c.tenant_id, d.agent_id, c.server_id, s.id,
+                s.destination_id, s.object_key, d.name, c.database_name
+         FROM backup_configs c
+         JOIN database_servers d ON d.id = c.server_id
+         JOIN agents a ON a.id = d.agent_id
+         JOIN LATERAL (SELECT * FROM snapshots x WHERE x.backup_config_id = c.id
+                       ORDER BY x.created_at DESC, x.id DESC LIMIT 1) s ON true
+         WHERE c.restore_test
+           AND CASE WHEN a.version ~ '^[0-9]+\\.[0-9]+\\.[0-9]+$'
+                    THEN string_to_array(a.version, '.')::int[] >= {SCRATCH_AGENT}
+                    ELSE true END
+           AND (c.restore_tested_at IS NULL OR c.restore_tested_at < now() - interval '7 days'
+                OR (NOT c.restore_test_ok AND c.restore_tested_at < now() - interval '1 day'))
+           AND c.tenant_id NOT IN (SELECT id FROM tenants WHERE suspended_at IS NOT NULL)
+           AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.tenant_id = c.tenant_id AND j.scratch
+                           AND j.status IN ('pending', 'running'))
+           AND {IDLE}
+         ORDER BY c.tenant_id, c.restore_tested_at NULLS FIRST
+         LIMIT 50"
+    )))
+    .fetch_all(&app.sys)
+    .await?;
+    for (config, tenant, agent, server, snapshot, destination, object_key, server_name, database) in
+        due
+    {
+        let scratch = format!("dbm_rt_{}", &Uuid::new_v4().simple().to_string()[..12]);
+        let job = jobs::NewJob {
+            backup_config_id: Some(config),
+            server_id: Some(server),
+            destination_id: Some(destination),
+            snapshot_id: Some(snapshot),
+            database_name: Some(scratch),
+            object_key: Some(object_key),
+            scratch: true,
+            ..jobs::NewJob::new(
+                "restore",
+                agent,
+                format!("restore test: {database} on {server_name}"),
+                "schedule",
+            )
+        };
+        if let Err(error) = crate::tenant::run_as(tenant, jobs::enqueue(&app.db, job)).await {
+            tracing::warn!("restore test not started: {}", error.detail());
         }
     }
     Ok(())

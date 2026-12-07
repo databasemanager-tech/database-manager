@@ -10,7 +10,8 @@ export const nav: { group: Key | null; items: { href: string; label: Key; icon: 
 	{ group: 'nav.backup', items: [
 		{ href: '/backups', label: 'nav.backups', icon: 'calendar' },
 		{ href: '/snapshots', label: 'nav.snapshots', icon: 'archive' },
-		{ href: '/jobs', label: 'nav.jobs', icon: 'list' }
+		{ href: '/jobs', label: 'nav.jobs', icon: 'list' },
+		{ href: '/reports', label: 'nav.reports', icon: 'clock' }
 	] },
 	{ group: 'nav.system', items: [
 		{ href: '/destinations', label: 'nav.destinations', icon: 'cloud' },

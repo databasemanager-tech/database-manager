@@ -44,6 +44,8 @@ pub struct NewJob {
     pub parent_id: Option<Uuid>,
     /// For a restore of a chain: stop replaying here.
     pub restore_until: Option<OffsetDateTime>,
+    /// A restore test: the agent drops the database again once it has worked.
+    pub scratch: bool,
 }
 
 impl NewJob {
@@ -65,6 +67,7 @@ impl NewJob {
             ssh_config_id: None,
             parent_id: None,
             restore_until: None,
+            scratch: false,
         }
     }
 }
@@ -73,8 +76,8 @@ pub async fn enqueue(db: &PgPool, job: NewJob) -> Result<Uuid, Error> {
     let id = sqlx::query_scalar(
         "INSERT INTO jobs (kind, agent_id, target, created_by, backup_config_id, server_id, destination_id,
                            snapshot_id, database_name, object_key, compression, level, key_id, ssh_config_id,
-                           parent_id, restore_until, tenant_id)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16,
+                           parent_id, restore_until, scratch, tenant_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17,
                  -- A job always belongs to the tenant of the agent that runs it.
                  (SELECT tenant_id FROM agents WHERE id = $2)) RETURNING id",
     )
@@ -94,6 +97,7 @@ pub async fn enqueue(db: &PgPool, job: NewJob) -> Result<Uuid, Error> {
     .bind(job.ssh_config_id)
     .bind(job.parent_id)
     .bind(job.restore_until)
+    .bind(job.scratch)
     .fetch_one(db)
     .await?;
     Ok(id)
@@ -277,6 +281,7 @@ struct Claimed {
     backup_config_id: Option<Uuid>,
     parent_id: Option<Uuid>,
     restore_until: Option<OffsetDateTime>,
+    scratch: bool,
 }
 
 #[derive(sqlx::FromRow)]
@@ -447,6 +452,7 @@ async fn task(app: &AppState, agent: Uuid, job: &Claimed) -> Result<Task, Error>
                 position: full.position_to,
                 increments,
                 until: job.restore_until.map(utc_text),
+                scratch: job.scratch,
             }
         }
         "test_database" => Task::TestDatabase {
@@ -525,7 +531,7 @@ pub async fn claim(State(app): State<AppState>, headers: HeaderMap) -> Result<Js
          WHERE id = (SELECT id FROM jobs WHERE agent_id = $1 AND status = 'pending'
                      ORDER BY created_at LIMIT 1 FOR UPDATE SKIP LOCKED)
          RETURNING id, tenant_id, lease, kind, server_id, destination_id, snapshot_id, database_name, object_key,
-                   compression, level, key_id, ssh_config_id, backup_config_id, parent_id, restore_until",
+                   compression, level, key_id, ssh_config_id, backup_config_id, parent_id, restore_until, scratch",
     )
     .bind(agent)
     .bind(f64::from(LEASE_SECS))
@@ -694,6 +700,16 @@ pub async fn finish(
             .bind(sealed)
             .execute(&mut *tx)
             .await?;
+    }
+    if !cancelled && kind == "restore" {
+        sqlx::query(
+            "UPDATE backup_configs SET restore_tested_at = now(), restore_test_ok = NOT $2
+             WHERE id = (SELECT backup_config_id FROM jobs WHERE id = $1 AND scratch)",
+        )
+        .bind(body.id)
+        .bind(failed)
+        .execute(&mut *tx)
+        .await?;
     }
     if !cancelled && kind == "verify_snapshot" {
         sqlx::query(

@@ -7489,3 +7489,198 @@ async fn stored_backups_are_read_back_and_a_bad_one_is_told(db: PgPool) {
     assert_eq!(count(&db, queued).await, 2);
     assert_eq!(count(&db, "SELECT count(*) FROM notifications").await, 1);
 }
+
+#[sqlx::test]
+async fn a_backup_can_ask_for_a_weekly_restore_test(db: PgPool) {
+    let state = state_for(db.clone(), false, Keypair::generate());
+    let app = licensed(db.clone(), app(state.clone()));
+    let cookie = admin(&app).await;
+    let agent = enroll(&app, &cookie, "a1").await;
+    let (server, destination, backup) = add_resources(&app, &cookie, &agent).await;
+    let entry = |database: &str, test: bool| {
+        json!({ "name": "nightly", "server_id": server, "database_name": database,
+            "destination_id": destination, "compression": "zstd", "level": 3, "restore_test": test })
+    };
+    let path = format!("/api/backups/{backup}");
+    // A whole instance has no scratch database to make.
+    let bad = call(&app, "PUT", &path, Some(&cookie), Some(entry("_all", true))).await;
+    assert_eq!(bad.body["error"], "restore_test");
+    let ok = call(&app, "PUT", &path, Some(&cookie), Some(entry("shop", true))).await;
+    assert_eq!(ok.status, StatusCode::NO_CONTENT, "{}", ok.body);
+
+    // Nothing to restore yet.
+    let scratch = "SELECT count(*) FROM jobs WHERE kind = 'restore' AND scratch";
+    state.schedule_once().await;
+    assert_eq!(count(&db, scratch).await, 0);
+
+    call(
+        &app,
+        "POST",
+        &format!("/api/backups/{backup}/run"),
+        Some(&cookie),
+        None,
+    )
+    .await;
+    let made = as_agent(&app, &agent, "/api/agent/jobs/claim", json!({})).await;
+    let done = json!({ "id": made.body["job"]["id"], "lease": made.body["job"]["lease"], "bytes": 10,
+        "logs": [], "error": null, "sha256": "a".repeat(64) });
+    as_agent(&app, &agent, "/api/agent/jobs/finish", done).await;
+    // An agent from before the scratch database was dropped is not asked to test.
+    sqlx::query("UPDATE agents SET version = '0.4.2'")
+        .execute(&db)
+        .await
+        .unwrap();
+    state.schedule_once().await;
+    assert_eq!(
+        count(&db, scratch).await,
+        0,
+        "old agent waits for an upgrade"
+    );
+    sqlx::query("UPDATE agents SET version = '0.4.3'")
+        .execute(&db)
+        .await
+        .unwrap();
+    state.schedule_once().await;
+    state.schedule_once().await;
+    assert_eq!(
+        count(&db, scratch).await,
+        1,
+        "queued once, not once per pass"
+    );
+    let name: String =
+        sqlx::query_scalar("SELECT database_name FROM jobs WHERE kind = 'restore' AND scratch")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert!(name.starts_with("dbm_rt_") && name.len() == 19, "{name}");
+
+    let claimed = as_agent(&app, &agent, "/api/agent/jobs/claim", json!({})).await;
+    let task = &claimed.body["job"]["task"];
+    assert_eq!(task["kind"], "restore");
+    assert_eq!(task["scratch"], true);
+    assert_eq!(task["name"], name);
+    let finish = |error: Option<&'static str>| {
+        let done = json!({ "id": claimed.body["job"]["id"], "lease": claimed.body["job"]["lease"],
+            "bytes": 0, "logs": [], "error": error, "sha256": null });
+        as_agent(&app, &agent, "/api/agent/jobs/finish", done)
+    };
+    finish(Some("restored, but could not remove it")).await;
+    let state_of = || async {
+        let row: (bool, Option<bool>) = sqlx::query_as(
+            "SELECT restore_tested_at IS NOT NULL, restore_test_ok FROM backup_configs",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        row
+    };
+    assert_eq!(state_of().await, (true, Some(false)));
+    // A failed test waits a day; a later pass does not start another.
+    state.schedule_once().await;
+    assert_eq!(count(&db, scratch).await, 1);
+
+    sqlx::query("UPDATE backup_configs SET restore_tested_at = now() - interval '2 days'")
+        .execute(&db)
+        .await
+        .unwrap();
+    state.schedule_once().await;
+    assert_eq!(count(&db, scratch).await, 2);
+    let claimed = as_agent(&app, &agent, "/api/agent/jobs/claim", json!({})).await;
+    let done = json!({ "id": claimed.body["job"]["id"], "lease": claimed.body["job"]["lease"],
+        "bytes": 0, "logs": [], "error": null, "sha256": null });
+    as_agent(&app, &agent, "/api/agent/jobs/finish", done).await;
+    assert_eq!(state_of().await, (true, Some(true)));
+    // Passed this week: left alone.
+    state.schedule_once().await;
+    assert_eq!(count(&db, scratch).await, 2);
+
+    // A restore the user starts is never a test.
+    let listed = call(&app, "GET", "/api/backups", Some(&cookie), None).await;
+    assert_eq!(listed.body[0]["restore_test"], true);
+    assert_eq!(listed.body[0]["restore_test_ok"], true);
+}
+
+#[sqlx::test]
+async fn the_recovery_report_reads_the_gaps_between_backups_and_the_restore_times(db: PgPool) {
+    let state = state_for(db.clone(), false, Keypair::generate());
+    let app = licensed(db.clone(), app(state));
+    let cookie = admin(&app).await;
+    let agent = enroll(&app, &cookie, "a1").await;
+    let (_, _, backup) = add_resources(&app, &cookie, &agent).await;
+
+    assert_eq!(
+        call(&app, "GET", "/api/reports/recovery", None, None)
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+    let bad = call(
+        &app,
+        "GET",
+        "/api/reports/recovery?days=0",
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(bad.body["error"], "days");
+
+    // No backup yet: nothing to measure.
+    let empty = call(&app, "GET", "/api/reports/recovery", Some(&cookie), None).await;
+    assert_eq!(empty.body[0]["backups"], 0, "{}", empty.body);
+    assert!(empty.body[0]["rpo_secs"].is_null());
+
+    for _ in 0..3 {
+        call(
+            &app,
+            "POST",
+            &format!("/api/backups/{backup}/run"),
+            Some(&cookie),
+            None,
+        )
+        .await;
+        let made = as_agent(&app, &agent, "/api/agent/jobs/claim", json!({})).await;
+        let done = json!({ "id": made.body["job"]["id"], "lease": made.body["job"]["lease"], "bytes": 10,
+            "logs": [], "error": null, "sha256": "a".repeat(64) });
+        as_agent(&app, &agent, "/api/agent/jobs/finish", done).await;
+    }
+    // Backups 30 h, 10 h and 1 h ago: the longest gap is 20 h, the newest is 1 h old.
+    sqlx::query(
+        "UPDATE snapshots s SET created_at = now() - make_interval(hours => x.h)
+         FROM (SELECT id, (ARRAY[30, 10, 1])[row_number() OVER (ORDER BY created_at, id)] AS h
+               FROM snapshots) x WHERE s.id = x.id",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    // Two restores of 90 s and 30 s, and one that failed.
+    sqlx::query(
+        "INSERT INTO jobs (kind, agent_id, target, created_by, tenant_id, status, snapshot_id, started_at, finished_at)
+         SELECT 'restore', a.id, 't', 'u', a.tenant_id, v.status, (SELECT id FROM snapshots LIMIT 1),
+                now() - make_interval(secs => v.secs), now()
+         FROM agents a, (VALUES ('completed', 90), ('completed', 30), ('failed', 500)) v (status, secs)",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+
+    let report = call(&app, "GET", "/api/reports/recovery", Some(&cookie), None).await;
+    let row = &report.body[0];
+    assert_eq!(row["backups"], 3);
+    let hours = |key: &str| row[key].as_i64().unwrap() as f64 / 3600.0;
+    assert!((hours("rpo_secs") - 20.0).abs() < 0.01, "{row}");
+    assert!((hours("age_secs") - 1.0).abs() < 0.01, "{row}");
+    assert_eq!(row["restores"], 2);
+    assert_eq!(row["max_restore_secs"], 90);
+    assert_eq!(row["avg_restore_secs"], 60);
+
+    // A one-day window drops the oldest backup, so the gap that remains is 9 h.
+    let short = call(
+        &app,
+        "GET",
+        "/api/reports/recovery?days=1",
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert!((short.body[0]["rpo_secs"].as_i64().unwrap() as f64 / 3600.0 - 9.0).abs() < 0.01);
+}

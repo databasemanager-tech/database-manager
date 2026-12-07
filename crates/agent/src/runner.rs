@@ -552,6 +552,7 @@ pub async fn run(state: &State, job: Job, progress: Progress) -> Result<Output> 
             position,
             increments,
             until,
+            scratch,
         } => {
             backup_key(&object_key)?;
             for link in &increments {
@@ -682,6 +683,12 @@ pub async fn run(state: &State, job: Job, progress: Progress) -> Result<Output> 
                 }
                 if !until.is_empty() && count > 0 {
                     shared.log("info", format!("replayed up to {until} UTC"));
+                }
+                // A test has proved what it was for; only a database this job made is dropped.
+                if scratch && created {
+                    engines::drop_database(&database, &name)
+                        .map_err(|d| format!("restored, but could not remove {name}: {d}"))?;
+                    shared.log("info", format!("removed the test database {name}"));
                 }
                 Ok(())
             })

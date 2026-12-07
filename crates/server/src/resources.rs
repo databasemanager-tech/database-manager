@@ -630,6 +630,10 @@ pub struct Backup {
     base: Option<String>,
     /// How many of its latest runs in a row were replaced by full backups.
     restarts: i32,
+    restore_test: bool,
+    #[serde(with = "time::serde::rfc3339::option")]
+    restore_tested_at: Option<OffsetDateTime>,
+    restore_test_ok: Option<bool>,
 }
 
 pub async fn list_backups(
@@ -641,7 +645,8 @@ pub async fn list_backups(
                 d.name AS destination, b.compression, b.level, b.schedule, b.timezone, b.next_run_at,
                 b.retention_unit, b.retention_value, b.keep_daily, b.keep_weekly, b.keep_monthly,
                 b.base_id, (SELECT f.name FROM backup_configs f WHERE f.id = b.base_id) AS base,
-                CASE WHEN b.base_id IS NULL THEN 0 ELSE restart_streak(b.id) END AS restarts
+                CASE WHEN b.base_id IS NULL THEN 0 ELSE restart_streak(b.id) END AS restarts,
+                b.restore_test, b.restore_tested_at, b.restore_test_ok
          FROM backup_configs b
          JOIN database_servers s ON s.id = b.server_id
          JOIN destinations d ON d.id = b.destination_id
@@ -729,6 +734,8 @@ pub struct NewBackup {
     destination_id: Uuid,
     compression: String,
     level: i32,
+    #[serde(default)]
+    restore_test: bool,
     #[serde(flatten)]
     plan: Plan,
 }
@@ -846,6 +853,13 @@ async fn check_backup(
     if !valid_target(&engine, &body.database_name) {
         return Err(Error::Invalid("database_name"));
     }
+    // A scratch database can be made and dropped for these only, and not for a whole instance.
+    if body.restore_test
+        && (!matches!(engine.as_str(), "postgresql" | "mysql" | "mariadb")
+            || body.database_name == dbm_shared::jobs::WHOLE)
+    {
+        return Err(Error::Invalid("restore_test"));
+    }
     let max_level = if body.compression == "zstd" { 19 } else { 9 };
     if !COMPRESSIONS.contains(&body.compression.as_str()) || !(1..=max_level).contains(&body.level)
     {
@@ -894,8 +908,8 @@ pub async fn create_backup(
     sqlx::query(
         "INSERT INTO backup_configs (name, server_id, database_name, destination_id, compression, level,
              schedule, timezone, next_run_at, retention_unit, retention_value, keep_daily, keep_weekly,
-             keep_monthly, tenant_id)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
+             keep_monthly, tenant_id, restore_test)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)",
     )
     .bind(&name)
     .bind(body.server_id)
@@ -912,6 +926,7 @@ pub async fn create_backup(
     .bind(planned.keep[1])
     .bind(planned.keep[2])
     .bind(me.tenant_id)
+    .bind(body.restore_test)
     .execute(&app.db)
     .await?;
     let target = format!("backup {name}");
@@ -975,7 +990,8 @@ pub async fn update_backup(
                  THEN now() ELSE retention_since END,
              name = $2, server_id = $3, database_name = $4, destination_id = $5, compression = $6,
              level = $7, schedule = $8, timezone = $9, next_run_at = $10, retention_unit = $11,
-             retention_value = $12, keep_daily = $13, keep_weekly = $14, keep_monthly = $15
+             retention_value = $12, keep_daily = $13, keep_weekly = $14, keep_monthly = $15,
+             restore_test = $17
          WHERE id = $1 AND tenant_id = $16",
     )
     .bind(id)
@@ -994,6 +1010,7 @@ pub async fn update_backup(
     .bind(planned.keep[1])
     .bind(planned.keep[2])
     .bind(me.tenant_id)
+    .bind(body.restore_test)
     .execute(&app.db)
     .await?;
     if found.rows_affected() == 0 {

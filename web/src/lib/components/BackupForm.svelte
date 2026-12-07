@@ -33,7 +33,8 @@
 		database_name: initial?.database_name ?? '',
 		destination_id: initial?.destination_id ?? '',
 		compression: initial?.compression ?? 'zstd',
-		level: initial?.level ?? 3
+		level: initial?.level ?? 3,
+		restore_test: initial?.restore_test ?? false
 	});
 	let schedule = $state(initial ? fromCron(initial.schedule) : newSchedule('daily'));
 	let timezone = $state(initial?.schedule ? initial.timezone : zone());
@@ -60,6 +61,8 @@
 
 	const usable = $derived(destinations.filter((d) => d.agent_id === server?.agent_id));
 	const target = $derived(targetField(server?.engine));
+	// A scratch database can be made and dropped for these, and not for a whole instance.
+	const canTest = $derived(['postgresql', 'mysql', 'mariadb'].includes(server?.engine ?? '') && form.database_name !== '_all');
 	const maxLevel = $derived(form.compression === 'zstd' ? 19 : 9);
 
 	async function load() {
@@ -93,7 +96,7 @@
 			const body =
 				kind === 'incremental'
 					? { name: form.name, base_id: baseId, schedule: plan.schedule, timezone: plan.timezone }
-					: { ...form, level: Math.min(form.level, maxLevel), ...plan };
+					: { ...form, restore_test: canTest && form.restore_test, level: Math.min(form.level, maxLevel), ...plan };
 			if (initial) await request('PUT', `/backups/${initial.id}`, body);
 			else await request('POST', '/backups', body);
 			toast(t(initial ? 'toast.updated' : 'toast.created', { name: form.name }));
@@ -136,6 +139,10 @@
 		{/if}
 	</div>
 	<SchedulePicker legend={t('col.schedule')} bind:value={schedule} bind:timezone />
+	{#if canTest}
+		<label class="mb-1 flex items-center gap-2 text-sm font-medium"><input type="checkbox" bind:checked={form.restore_test} />{t('backups.restoreTest')}</label>
+		<p class="mb-3 text-xs text-dim">{t('backups.restoreTestHelp')}</p>
+	{/if}
 	<RetentionPicker bind:value={retention} />
 	{#if initial}<p class="mb-3 text-xs text-dim">{t('retention.fromNow')}</p>{/if}
 	<p class="mb-3 rounded-lg bg-muted p-3 text-sm">{t('backups.phaseNote')}</p>
