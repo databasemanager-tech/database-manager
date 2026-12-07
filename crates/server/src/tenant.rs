@@ -78,6 +78,7 @@ mod tests {
     #[test]
     fn only_reviewed_modules_use_the_system_pool() {
         const REVIEWED: &[&str] = &[
+            "addons.rs",
             "agents.rs",
             "auth.rs",
             "billing.rs",
@@ -85,6 +86,7 @@ mod tests {
             "license.rs",
             "licenses.rs",
             "notify.rs",
+            "plan.rs",
             "platform.rs",
             "prices.rs",
             "prune.rs",

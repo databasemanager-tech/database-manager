@@ -132,8 +132,8 @@ mod tests {
         assert!(check_schedule(&lite, "0 0 * * *", "America/New_York").is_ok());
         assert!(check_schedule(&max, "* * * * *", "UTC").is_ok());
 
-        assert!(check_retention(&lite, Some("days"), Some(30)).is_ok());
-        assert!(check_retention(&lite, Some("days"), Some(31)).is_err());
+        assert!(check_retention(&lite, Some("days"), Some(14)).is_ok());
+        assert!(check_retention(&lite, Some("days"), Some(15)).is_err());
         assert!(check_retention(&lite, Some("months"), Some(2)).is_err());
         assert!(check_retention(&lite, None, None).is_ok());
         assert!(check_retention(&plus, Some("months"), Some(12)).is_ok());

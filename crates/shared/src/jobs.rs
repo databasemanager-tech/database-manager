@@ -287,6 +287,21 @@ pub enum Task {
         destination: Sealed,
         object_key: String,
     },
+    /// Read a stored file back and check it against its record, without restoring it.
+    VerifySnapshot {
+        destination: Sealed,
+        object_key: String,
+        sha256: String,
+        /// The agent's own MAC over the record; absent for snapshots made before it existed.
+        #[serde(default)]
+        manifest: Option<String>,
+        compression: String,
+        /// Where an increment starts and ends, or where a full backup ends.
+        #[serde(default)]
+        from: Option<String>,
+        #[serde(default)]
+        to: Option<String>,
+    },
     /// Make a short-lived download link for a stored file.
     PresignSnapshot {
         destination: Sealed,

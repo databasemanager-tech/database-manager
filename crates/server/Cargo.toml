@@ -1,6 +1,6 @@
 [package]
 name = "dbm-server"
-version = "0.3.1"
+version = "0.4.2"
 edition = "2024"
 
 
@@ -13,7 +13,7 @@ chacha20poly1305 = "0.11.0"
 chrono = { version = "0.4", default-features = false }
 chrono-tz = "0.10"
 croner = "5"
-dbm-shared = { version = "0.3.1", path = "../shared" }
+dbm-shared = { version = "0.4.2", path = "../shared" }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 getrandom = "0.4"
 lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "tokio1", "tokio1-rustls-tls", "rustls-native-certs"] }

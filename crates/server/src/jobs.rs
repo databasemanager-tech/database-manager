@@ -469,6 +469,32 @@ async fn task(app: &AppState, agent: Uuid, job: &Claimed) -> Result<Task, Error>
             destination: destination().await?,
             object_key: job.object_key.clone().ok_or_else(missing)?,
         },
+        "verify_snapshot" => {
+            let (sha256, manifest, compression, from, to): (
+                String,
+                Option<String>,
+                String,
+                Option<String>,
+                Option<String>,
+            ) = sqlx::query_as(
+                "SELECT sha256, manifest, compression, position_from, position_to
+                 FROM snapshots WHERE id = $1 AND tenant_id = $2",
+            )
+            .bind(job.snapshot_id.ok_or_else(missing)?)
+            .bind(job.tenant_id)
+            .fetch_optional(&app.db)
+            .await?
+            .ok_or_else(missing)?;
+            Task::VerifySnapshot {
+                destination: destination().await?,
+                object_key: job.object_key.clone().ok_or_else(missing)?,
+                sha256,
+                manifest,
+                compression,
+                from,
+                to,
+            }
+        }
         "presign_snapshot" => Task::PresignSnapshot {
             destination: destination().await?,
             object_key: job.object_key.clone().ok_or_else(missing)?,
@@ -668,6 +694,16 @@ pub async fn finish(
             .bind(sealed)
             .execute(&mut *tx)
             .await?;
+    }
+    if !cancelled && kind == "verify_snapshot" {
+        sqlx::query(
+            "UPDATE snapshots SET verified_at = CASE WHEN $2 THEN verified_at ELSE now() END,
+                 verify_failed_at = CASE WHEN $2 THEN now() END WHERE id = $1",
+        )
+        .bind(snapshot_id)
+        .bind(failed)
+        .execute(&mut *tx)
+        .await?;
     }
     if !failed && !cancelled && kind == "delete_snapshot" {
         sqlx::query("DELETE FROM snapshots WHERE id = $1")

@@ -10,6 +10,23 @@ pub enum Plan {
     Max,
 }
 
+impl Limits {
+    /// These limits plus `units` purchased units of `kind`, held to the plan's cap.
+    pub fn with_addon(mut self, plan: Plan, kind: &str, units: i64) -> Self {
+        let extra = units
+            .saturating_mul(addon_unit(kind).unwrap_or(0))
+            .min(plan.addon_cap(kind));
+        match kind {
+            "agent" => self.agents += extra,
+            "databases" => self.databases += extra,
+            "destinations" => self.destinations += extra,
+            "users" => self.users += extra,
+            _ => {}
+        }
+        self
+    }
+}
+
 #[derive(Serialize, Clone, Copy, Debug)]
 pub struct Limits {
     pub agents: i64,
@@ -30,6 +47,9 @@ pub struct Limits {
     pub ssh_tunnel: bool,
     /// Telegram and Mattermost alerts.
     pub alerts: bool,
+    /// Channels of a plan without `alerts` that may still tell the team a backup failed
+    /// (Telegram only), so nobody pays just to learn their backups ran.
+    pub failure_alerts: i64,
     /// Alerts by e-mail, on top of the chat services.
     pub email_alerts: bool,
     pub download_links: bool,
@@ -59,7 +79,35 @@ const ALL: &[&str] = &[
     "opensearch",
 ];
 
+/// Capacity sold on top of a plan: the kind and how much one purchased unit adds.
+pub const ADDONS: [(&str, i64); 4] = [
+    ("agent", 1),
+    ("databases", 5),
+    ("destinations", 5),
+    ("users", 10),
+];
+
+/// What one unit of `kind` adds, or `None` for a kind that is not sold.
+pub fn addon_unit(kind: &str) -> Option<i64> {
+    ADDONS
+        .iter()
+        .find(|(k, _)| *k == kind)
+        .map(|(_, unit)| *unit)
+}
+
 impl Plan {
+    /// The most extra capacity of `kind` a plan may hold. Plus stops short of Max, so a team that
+    /// outgrows it has a reason to move up; Lite and Max sell none.
+    pub fn addon_cap(self, kind: &str) -> i64 {
+        match (self, kind) {
+            (Plan::Plus, "agent") => 5,
+            (Plan::Plus, "databases") => 35,
+            (Plan::Plus, "destinations") => 10,
+            (Plan::Plus, "users") => 30,
+            _ => 0,
+        }
+    }
+
     pub fn parse(text: &str) -> Option<Self> {
         match text {
             "lite" => Some(Plan::Lite),
@@ -84,17 +132,18 @@ impl Plan {
                 databases: 3,
                 destinations: 2,
                 users: 2,
-                engines: BASIC,
+                engines: MORE,
                 storage: &["s3"],
                 incremental: &[],
                 min_interval_minutes: 24 * 60,
-                max_retention_days: 30,
+                max_retention_days: 14,
                 gfs: false,
                 ssh_tunnel: false,
                 alerts: false,
+                failure_alerts: 1,
                 email_alerts: false,
                 download_links: false,
-                audit_days: 30,
+                audit_days: 14,
                 audit_export: false,
             },
             Plan::Plus => Limits {
@@ -110,6 +159,7 @@ impl Plan {
                 gfs: false,
                 ssh_tunnel: true,
                 alerts: true,
+                failure_alerts: 0,
                 email_alerts: false,
                 download_links: true,
                 audit_days: 365,
@@ -128,6 +178,7 @@ impl Plan {
                 gfs: true,
                 ssh_tunnel: true,
                 alerts: true,
+                failure_alerts: 0,
                 email_alerts: true,
                 download_links: true,
                 audit_days: 3 * 365,
@@ -188,6 +239,7 @@ impl Edition {
             gfs: false,
             ssh_tunnel: false,
             alerts: true,
+            failure_alerts: 0,
             email_alerts: false,
             download_links: false,
             audit_days: 3650,
@@ -246,6 +298,19 @@ mod tests {
         }
         assert_eq!(max.engines.len(), ENGINES.len());
         assert!(max.engines.iter().all(|e| ENGINES.contains(e)));
+        // Add-ons stay under Max, and only Plus sells them.
+        for (kind, unit) in ADDONS {
+            assert!(Plan::Plus.addon_cap(kind) > 0 && Plan::Plus.addon_cap(kind) % unit == 0);
+            assert_eq!(Plan::Lite.addon_cap(kind) + Plan::Max.addon_cap(kind), 0);
+        }
+        let grown = plus.with_addon(Plan::Plus, "databases", 100);
+        assert_eq!(grown.databases, plus.databases + 35);
+        assert!(grown.databases < max.databases);
+        assert_eq!(
+            plus.with_addon(Plan::Plus, "agent", 2).agents,
+            plus.agents + 2
+        );
+        assert_eq!(lite.with_addon(Plan::Lite, "agent", 2).agents, lite.agents);
         assert_eq!(Plan::parse("plus").map(Plan::as_str), Some("plus"));
         assert!(Plan::parse("gold").is_none());
     }

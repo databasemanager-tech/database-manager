@@ -34,6 +34,8 @@ pub async fn round(app: &AppState) {
     report("starting scheduled backups", due(app).await);
     report("applying retention", retention(app).await);
     report("checking agents", agents(app).await);
+    report("checking missed backups", missed(app).await);
+    report("verifying stored backups", verify(app).await);
     report("sending alerts", notify::send_pending(app).await);
 }
 
@@ -151,7 +153,71 @@ async fn retention(app: &AppState) -> Result<(), Error> {
     Ok(())
 }
 
+/// How often a stored backup is read back, and how long a failed one waits before the next try.
+const VERIFY_DAYS: i32 = 7;
+
+/// Reads stored backups back, one per team at a time, so a damaged file is found early without
+/// flooding the agent or the storage. New backups are checked first, then the longest unchecked.
+async fn verify(app: &AppState) -> Result<(), Error> {
+    let due: Vec<(Uuid, Uuid, Uuid, String, String, Uuid)> = sqlx::query_as(
+        "SELECT DISTINCT ON (s.tenant_id) s.id, s.tenant_id, d.agent_id, s.server_name, s.object_key, s.destination_id
+         FROM snapshots s JOIN destinations d ON d.id = s.destination_id
+         WHERE ((s.verified_at IS NULL AND s.created_at < now() - interval '1 hour')
+                OR s.verified_at < now() - make_interval(days => $1))
+           AND (s.verify_failed_at IS NULL OR s.verify_failed_at < now() - interval '1 day')
+           AND s.tenant_id NOT IN (SELECT id FROM tenants WHERE suspended_at IS NOT NULL)
+           AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.tenant_id = s.tenant_id
+                           AND j.kind = 'verify_snapshot' AND j.status IN ('pending', 'running'))
+           AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.snapshot_id = s.id
+                           AND (j.status IN ('pending', 'running')
+                                OR (j.kind = 'delete_snapshot' AND j.created_at > now() - interval '6 hours')))
+         ORDER BY s.tenant_id, s.verified_at NULLS FIRST, s.created_at DESC
+         LIMIT 50",
+    )
+    .bind(VERIFY_DAYS)
+    .fetch_all(&app.sys)
+    .await?;
+    for (id, tenant, agent, server, object_key, destination) in due {
+        let job = jobs::NewJob {
+            destination_id: Some(destination),
+            snapshot_id: Some(id),
+            object_key: Some(object_key),
+            ..jobs::NewJob::new("verify_snapshot", agent, server, "schedule")
+        };
+        if let Err(error) = crate::tenant::run_as(tenant, jobs::enqueue(&app.db, job)).await {
+            tracing::warn!("backup check not started: {}", error.detail());
+        }
+    }
+    Ok(())
+}
+
 /// One alert per outage.
+/// How long a scheduled backup may wait for its agent before it counts as missed.
+const MISSED_MINUTES: i32 = 30;
+
+/// Scheduled backups still waiting for an agent long after their time: the agent is offline,
+/// stuck on another job, or gone. One alert per job; the backup still runs when the agent returns.
+async fn missed(app: &AppState) -> Result<(), Error> {
+    sqlx::query(
+        "WITH late AS (
+             UPDATE jobs j SET missed_alerted = true
+             WHERE j.status = 'pending' AND j.kind = 'backup' AND j.created_by = 'schedule'
+               AND NOT j.missed_alerted AND j.created_at < now() - make_interval(mins => $1)
+             RETURNING j.tenant_id, j.target, j.agent_id, j.created_at
+         )
+         SELECT queue_alert(l.tenant_id, 'backup_missed',
+                    format(E'Backup terjadwal belum berjalan: %s\nSejak %s UTC, agent %s belum mengambilnya.',
+                           l.target, to_char(l.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI'), a.name),
+                    format(E'Scheduled backup has not run: %s\nWaiting since %s UTC; agent %s has not picked it up.',
+                           l.target, to_char(l.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI'), a.name))
+         FROM late l JOIN agents a ON a.id = l.agent_id",
+    )
+    .bind(MISSED_MINUTES)
+    .execute(&app.sys)
+    .await?;
+    Ok(())
+}
+
 async fn agents(app: &AppState) -> Result<(), Error> {
     sqlx::query(
         "WITH gone AS (

@@ -704,6 +704,44 @@ pub async fn run(state: &State, job: Job, progress: Progress) -> Result<Output> 
             progress.log("ok", format!("deleted {object_key}"));
             Ok(Output::default())
         }
+        Task::VerifySnapshot {
+            destination,
+            object_key,
+            sha256,
+            manifest,
+            compression,
+            from,
+            to,
+        } => {
+            backup_key(&object_key)?;
+            let positions = to.as_deref().map(|to| (from.as_deref().unwrap_or(""), to));
+            trusted(
+                state,
+                &progress,
+                &object_key,
+                &sha256,
+                &compression,
+                positions,
+                manifest.as_deref(),
+            )?;
+            // Only the hash is wanted, so the bytes go nowhere and no disk is used.
+            // shortcut: /dev/null, unix agents only; a Windows agent would need a sink writer.
+            let mut sink = tokio::fs::File::create("/dev/null").await?;
+            progress.log("info", format!("reading {object_key}"));
+            let got = store(state, &destination)
+                .await?
+                .0
+                .download(&object_key, &mut sink, &progress)
+                .await
+                .map_err(no_room)?;
+            if got != sha256 {
+                return Err(
+                    "checksum mismatch: the stored file is not the one that was backed up".into(),
+                );
+            }
+            progress.log("ok", "backup is intact");
+            Ok(Output::default())
+        }
         Task::PresignSnapshot {
             destination,
             object_key,

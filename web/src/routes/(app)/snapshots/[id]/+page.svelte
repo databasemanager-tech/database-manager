@@ -123,6 +123,12 @@
 			<dt class="text-dim">{t('wizard.compression')}</dt><dd>{snapshot.compression} · age</dd>
 			<dt class="text-dim">SHA-256</dt><dd><code class="text-xs break-all">{snapshot.sha256}</code></dd>
 			<dt class="text-dim">{t('col.expires')}</dt><dd>{snapshot.expires_at ? dateTime(snapshot.expires_at) : '-'}</dd>
+			<dt class="text-dim">{t('snapshots.integrity')}</dt>
+			<dd>
+				{#if snapshot.verify_failed_at}{t('snapshots.integrityFailed', { time: dateTime(snapshot.verify_failed_at) })}
+				{:else if snapshot.verified_at}{t('snapshots.integrityOk', { time: dateTime(snapshot.verified_at) })}
+				{:else}{t('snapshots.integrityNone')}{/if}
+			</dd>
 		</dl>
 		{#if canOperate() && snapshot.storage === 's3'}
 			<div class="mt-4 flex flex-wrap items-center gap-2">

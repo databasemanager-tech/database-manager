@@ -171,11 +171,18 @@ pub struct Snapshot {
     /// On increments: when the chain's full backup was made, the earliest time to restore to.
     #[serde(with = "time::serde::rfc3339::option")]
     chain_started_at: Option<OffsetDateTime>,
+    /// Last time the stored file was read back and matched its record.
+    #[serde(with = "time::serde::rfc3339::option")]
+    verified_at: Option<OffsetDateTime>,
+    /// Set while the last check failed; the next good check clears it.
+    #[serde(with = "time::serde::rfc3339::option")]
+    verify_failed_at: Option<OffsetDateTime>,
 }
 
 const SELECT: &str = "SELECT s.id, s.server_name, s.database_name, d.name AS destination, d.agent_id, s.object_key,
     s.size, s.sha256, s.compression, s.engine, d.kind AS storage, s.created_at, s.expires_at, s.parent_id,
-    (SELECT f.created_at FROM snapshots f WHERE f.id = s.chain_id AND s.parent_id IS NOT NULL) AS chain_started_at
+    (SELECT f.created_at FROM snapshots f WHERE f.id = s.chain_id AND s.parent_id IS NOT NULL) AS chain_started_at,
+    s.verified_at, s.verify_failed_at
     FROM snapshots s JOIN destinations d ON d.id = s.destination_id";
 
 #[derive(Deserialize)]

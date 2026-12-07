@@ -5703,7 +5703,7 @@ async fn databases_storage_and_backup_entries_hold_with_payload_encryption_on(db
         assert_eq!(bare.body["error"], "e2ee_required", "{path}");
     }
     let mut mongo = extra.clone();
-    mongo["engine"] = json!("mongodb");
+    mongo["engine"] = json!("elasticsearch");
     let sftp = |id: &str, kind: &str| {
         json!({ "id": id, "name": "files", "agent_id": world.agent.id, "endpoint": "host:22", "bucket": "b",
             "prefix": "p", "kind": kind, "username": "u",
@@ -6388,6 +6388,10 @@ async fn rotation_and_chain_expiry_work_with_payload_encryption_on(db: PgPool) {
             .unwrap();
     }
     // Backups from before the retention was last changed are left alone.
+    sqlx::query("UPDATE snapshots SET verified_at = now()")
+        .execute(&db)
+        .await
+        .unwrap(); // keep the integrity check out of this test
     state.schedule_once().await;
     assert!(deleting().await.is_empty());
     sqlx::query("UPDATE backup_configs SET retention_since = now() - interval '1 year'")
@@ -6508,6 +6512,10 @@ async fn rotation_and_chain_expiry_work_with_payload_encryption_on(db: PgPool) {
         .execute(&db)
         .await
         .unwrap();
+    sqlx::query("UPDATE snapshots SET verified_at = now()")
+        .execute(&db)
+        .await
+        .unwrap(); // keep the integrity check out of this test
     state.schedule_once().await;
     assert!(
         deleting().await.is_empty(),
@@ -7299,4 +7307,185 @@ async fn the_license_works_with_payload_encryption_on(db: PgPool) {
     assert_eq!(export.status, StatusCode::OK);
     let reply = encrypted(&app, &key, "DELETE", "/api/license", cookie, None).await;
     assert_eq!(reply.status, StatusCode::NO_CONTENT);
+}
+
+#[sqlx::test]
+async fn a_scheduled_backup_no_agent_picked_up_is_told_once(db: PgPool) {
+    let (chat, seen) = fake_chat().await;
+    let config = Config {
+        cookie_secure: true,
+        trust_proxy: None,
+        turnstile: None,
+        e2ee_required: false,
+        extra_recipient: None,
+        telegram_api: chat.clone(),
+        private_webhooks: true,
+        smtp: None,
+        public_url: None,
+    };
+    let master = MasterKey::parse("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=").unwrap();
+    let state = AppState::new(db.clone(), config, Keypair::generate(), master)
+        .with_license_key(&license_keys().1);
+    let app = licensed(db.clone(), app(state.clone()));
+    let cookie = admin(&app).await;
+    let agent = enroll(&app, &cookie, "a1").await;
+    let (_, _, backup) = add_resources(&app, &cookie, &agent).await;
+    let hook = json!({ "name": "ops", "events": ["backup_missed"], "lang": "en",
+        "secret": { "kind": "mattermost", "webhook_url": format!("{chat}/hooks/ops") } });
+    let made = call(
+        &app,
+        "POST",
+        "/api/notification-channels",
+        Some(&cookie),
+        Some(hook),
+    )
+    .await;
+    assert_eq!(made.status, StatusCode::CREATED, "{}", made.body);
+
+    let queue = |minutes: i32, by: &'static str| {
+        let (db, agent, backup) = (db.clone(), agent.id.clone(), backup.clone());
+        async move {
+            sqlx::query(
+                "INSERT INTO jobs (kind, agent_id, target, created_by, tenant_id, backup_config_id, created_at)
+                 SELECT 'backup', $1::uuid, 'shop on db1', $3, tenant_id, id, now() - make_interval(mins => $2)
+                 FROM backup_configs WHERE id = $4::uuid",
+            )
+            .bind(agent)
+            .bind(minutes)
+            .bind(by)
+            .bind(backup)
+            .execute(&db)
+            .await
+            .unwrap();
+        }
+    };
+    let told = || {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, t)| t.contains("has not run"))
+            .count()
+    };
+
+    // Recently queued, or started by a person: nothing to say.
+    queue(5, "schedule").await;
+    state.schedule_once().await;
+    assert_eq!(told(), 0);
+    sqlx::query("DELETE FROM jobs").execute(&db).await.unwrap();
+    queue(90, "admin@example.com").await;
+    state.schedule_once().await;
+    assert_eq!(told(), 0);
+    sqlx::query("DELETE FROM jobs").execute(&db).await.unwrap();
+
+    // Long waiting and scheduled: told once, however many passes follow.
+    queue(90, "schedule").await;
+    state.schedule_once().await;
+    state.schedule_once().await;
+    assert_eq!(told(), 1);
+    let text = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(_, t)| t.contains("has not run"))
+        .unwrap()
+        .1
+        .clone();
+    assert!(
+        text.contains("shop on db1") && text.contains("a1"),
+        "{text}"
+    );
+}
+
+#[sqlx::test]
+async fn stored_backups_are_read_back_and_a_bad_one_is_told(db: PgPool) {
+    let state = state_for(db.clone(), false, Keypair::generate());
+    let app = licensed(db.clone(), app(state.clone()));
+    let cookie = admin(&app).await;
+    let agent = enroll(&app, &cookie, "a1").await;
+    add_resources(&app, &cookie, &agent).await;
+    sqlx::query(
+        "INSERT INTO notification_channels (name, kind, target, secret, events, tenant_id)
+         SELECT 'c', 'telegram', 't', '\\x01', '{backup_corrupt}', id FROM tenants",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO backup_keys (recipient, secret, tenant_id) VALUES ('age1', '\\x00', (SELECT id FROM tenants LIMIT 1))")
+        .execute(&db)
+        .await
+        .unwrap();
+    let snapshot: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO snapshots (job_id, backup_config_id, server_name, database_name, destination_id,
+             object_key, size, sha256, compression, key_id, created_at, tenant_id)
+         SELECT gen_random_uuid(), c.id, 's', 'd', c.destination_id, 'backups/k.age', 1, 'abc', 'none',
+             (SELECT max(id) FROM backup_keys), now() - interval '2 hours', c.tenant_id FROM backup_configs c
+         RETURNING id",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    let queued = "SELECT count(*) FROM jobs WHERE kind = 'verify_snapshot'";
+
+    // A young backup waits; an older one is queued once, not once per pass.
+    sqlx::query("UPDATE snapshots SET created_at = now()")
+        .execute(&db)
+        .await
+        .unwrap();
+    state.schedule_once().await;
+    assert_eq!(count(&db, queued).await, 0);
+    sqlx::query("UPDATE snapshots SET created_at = now() - interval '2 hours'")
+        .execute(&db)
+        .await
+        .unwrap();
+    state.schedule_once().await;
+    state.schedule_once().await;
+    assert_eq!(count(&db, queued).await, 1);
+
+    let (app_ref, agent_ref) = (&app, &agent);
+    let finish = |error: Option<&'static str>| {
+        let (app, agent) = (app_ref, agent_ref);
+        async move {
+            let claimed = as_agent(app, agent, "/api/agent/jobs/claim", json!({})).await;
+            let task = &claimed.body["job"]["task"];
+            assert_eq!(task["kind"], "verify_snapshot");
+            assert_eq!(task["sha256"], "abc");
+            assert_eq!(task["object_key"], "backups/k.age");
+            let done = json!({ "id": claimed.body["job"]["id"], "lease": claimed.body["job"]["lease"],
+                "bytes": 0, "logs": [], "error": error, "sha256": null });
+            as_agent(app, agent, "/api/agent/jobs/finish", done).await;
+        }
+    };
+    finish(Some("checksum mismatch")).await;
+    let failed: bool = sqlx::query_scalar(
+        "SELECT verify_failed_at IS NOT NULL AND verified_at IS NULL FROM snapshots WHERE id = $1",
+    )
+    .bind(snapshot)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert!(failed);
+    assert_eq!(count(&db, "SELECT count(*) FROM notifications").await, 1);
+    // A failed check is not retried for a day.
+    state.schedule_once().await;
+    assert_eq!(count(&db, queued).await, 1);
+
+    sqlx::query("UPDATE snapshots SET verify_failed_at = now() - interval '2 days'")
+        .execute(&db)
+        .await
+        .unwrap();
+    state.schedule_once().await;
+    assert_eq!(count(&db, queued).await, 2);
+    finish(None).await;
+    let ok: bool = sqlx::query_scalar(
+        "SELECT verify_failed_at IS NULL AND verified_at IS NOT NULL FROM snapshots WHERE id = $1",
+    )
+    .bind(snapshot)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert!(ok);
+    // Checked this week: left alone.
+    state.schedule_once().await;
+    assert_eq!(count(&db, queued).await, 2);
+    assert_eq!(count(&db, "SELECT count(*) FROM notifications").await, 1);
 }

@@ -17,7 +17,7 @@
 	import { locale, t } from '#lib/i18n/index.svelte.ts';
 	import { isAdmin } from '#lib/session.svelte.ts';
 
-	const events = ['backup_failed', 'restore_failed', 'agent_offline'] as const;
+	const events = ['backup_failed', 'restore_failed', 'agent_offline', 'backup_missed', 'backup_corrupt'] as const;
 	const names = { telegram: 'Telegram', mattermost: 'Mattermost', slack: 'Slack', webhook: 'Webhook', email: 'Email' };
 	const blank = () => ({ name: '', kind: 'telegram' as string, bot_token: '', chat_id: '', webhook_url: '', to: '', events: [...events] as string[], lang: locale.current as string });
 

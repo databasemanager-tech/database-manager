@@ -24,7 +24,13 @@ use crate::{
 };
 
 const TABLE: &str = "notification_channels";
-const EVENTS: [&str; 3] = ["backup_failed", "restore_failed", "agent_offline"];
+const EVENTS: [&str; 5] = [
+    "backup_failed",
+    "restore_failed",
+    "agent_offline",
+    "backup_missed",
+    "backup_corrupt",
+];
 const ATTEMPTS: i32 = 5;
 /// Channels served at once.
 const PARALLEL: usize = 4;
@@ -411,6 +417,33 @@ async fn too_many_mail(app: &AppState, tenant: Uuid) -> Result<(), Error> {
     Ok(())
 }
 
+/// A plan without alerts may keep a few Telegram channels, so a failed backup is never silent.
+async fn failure_alert_only(
+    app: &AppState,
+    tenant: Uuid,
+    limits: &dbm_shared::plan::Limits,
+    kind: &str,
+    ignoring: Option<Uuid>,
+) -> Result<(), Error> {
+    if limits.alerts {
+        return Ok(());
+    }
+    if kind != "telegram" || limits.failure_alerts == 0 {
+        return Err(Error::PlanLimit("plan_alerts"));
+    }
+    let have: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM notification_channels WHERE tenant_id = $1 AND id IS DISTINCT FROM $2",
+    )
+    .bind(tenant)
+    .bind(ignoring)
+    .fetch_one(&app.db)
+    .await?;
+    if have >= limits.failure_alerts {
+        return Err(Error::PlanLimit("plan_alerts"));
+    }
+    Ok(())
+}
+
 pub async fn create(
     State(app): State<AppState>,
     Auth(me): Auth,
@@ -419,10 +452,10 @@ pub async fn create(
 ) -> Result<StatusCode, Error> {
     me.require_admin()?;
     let limits = plan::limits(&app, me.tenant_id).await?;
-    plan::allow(limits.alerts, "plan_alerts")?;
     let name = described(&body.name, &body.events)?;
     let id = Uuid::new_v4();
     let (kind, target, sealed) = seal(&app, id, body.secret)?;
+    failure_alert_only(&app, me.tenant_id, &limits, kind, None).await?;
     if kind == "email" {
         plan::allow(limits.email_alerts, "plan_email")?;
         too_many_mail(&app, me.tenant_id).await?;
@@ -467,12 +500,31 @@ pub async fn update(
 ) -> Result<StatusCode, Error> {
     me.require_admin()?;
     let limits = plan::limits(&app, me.tenant_id).await?;
-    plan::allow(limits.alerts, "plan_alerts")?;
     let name = described(&body.name, &body.events)?;
     let replaced = body
         .secret
         .map(|secret| seal(&app, id, secret))
         .transpose()?;
+    if let Some((kind, ..)) = &replaced {
+        failure_alert_only(&app, me.tenant_id, &limits, kind, Some(id)).await?;
+    } else if !limits.alerts {
+        // Without a new secret the channel keeps its kind; a plan without alerts only edits Telegram.
+        let kind: Option<String> = sqlx::query_scalar(
+            "SELECT kind FROM notification_channels WHERE id = $1 AND tenant_id = $2",
+        )
+        .bind(id)
+        .bind(me.tenant_id)
+        .fetch_optional(&app.db)
+        .await?;
+        failure_alert_only(
+            &app,
+            me.tenant_id,
+            &limits,
+            kind.as_deref().ok_or(Error::NotFound)?,
+            Some(id),
+        )
+        .await?;
+    }
     if replaced.as_ref().is_some_and(|(kind, ..)| *kind == "email") {
         plan::allow(limits.email_alerts, "plan_email")?;
     }
