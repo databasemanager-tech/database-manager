@@ -899,6 +899,126 @@ async fn add_resources(app: &Router, cookie: &str, agent: &Agent) -> (String, St
 }
 
 #[sqlx::test]
+async fn object_lock_is_set_per_destination_and_holds_a_backup_until_it_ends(db: PgPool) {
+    let app = router(db.clone());
+    let cookie = admin(&app).await;
+    let agent = enroll(&app, &cookie, "a1").await;
+    let (_, destination, backup) = add_resources(&app, &cookie, &agent).await;
+
+    // Only S3 can lock, with a mode and 1 to 3650 days.
+    let make = |id: &str, kind: &str, mode: &str, days: i32| {
+        json!({
+            "id": id, "name": format!("lock-{id}"), "agent_id": agent.id, "endpoint": "http://s3",
+            "bucket": "b", "prefix": "", "kind": kind, "lock_mode": mode, "lock_days": days,
+            "secret": sealed_for(&agent, id, "destination", r#"{"secret_key":"x"}"#),
+        })
+    };
+    for (kind, mode, days) in [
+        ("sftp", "compliance", 30),
+        ("s3", "compliance", 0),
+        ("s3", "weird", 5),
+        ("s3", "", 5),
+    ] {
+        let id = uuid::Uuid::new_v4().to_string();
+        let reply = call(
+            &app,
+            "POST",
+            "/api/destinations",
+            Some(&cookie),
+            Some(make(&id, kind, mode, days)),
+        )
+        .await;
+        assert_eq!(
+            reply.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{kind} {mode} {days}: {}",
+            reply.body
+        );
+    }
+    let id = uuid::Uuid::new_v4().to_string();
+    let ok = call(
+        &app,
+        "POST",
+        "/api/destinations",
+        Some(&cookie),
+        Some(make(&id, "s3", "governance", 30)),
+    )
+    .await;
+    assert_eq!(ok.status, StatusCode::CREATED, "{}", ok.body);
+    let listed = call(&app, "GET", "/api/destinations", Some(&cookie), None).await;
+    let row = listed
+        .body
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["id"] == id.as_str())
+        .unwrap();
+    assert_eq!(
+        (&row["lock_mode"], &row["lock_days"]),
+        (&json!("governance"), &json!(30))
+    );
+
+    // An agent from before Object Lock must not store a backup that should be locked.
+    sqlx::query(
+        "UPDATE destinations SET lock_mode = 'compliance', lock_days = 7 WHERE id = $1::uuid",
+    )
+    .bind(&destination)
+    .execute(&db)
+    .await
+    .unwrap();
+    let run = format!("/api/backups/{backup}/run");
+    let refused = call(&app, "POST", &run, Some(&cookie), None).await;
+    assert_eq!(
+        refused.body["error"], "agent_lock_unsupported",
+        "{}",
+        refused.body
+    );
+    sqlx::query("UPDATE agents SET version = '0.4.13'")
+        .execute(&db)
+        .await
+        .unwrap();
+    let queued = call(&app, "POST", &run, Some(&cookie), None).await;
+    assert_eq!(queued.status, StatusCode::OK, "{}", queued.body);
+    let job_id = queued.body["job_id"].as_str().unwrap().to_owned();
+
+    // The agent reports when the lock ends; the snapshot carries it.
+    let claimed = as_agent(&app, &agent, "/api/agent/jobs/claim", json!({})).await;
+    let until = (time::OffsetDateTime::now_utc() + time::Duration::days(7))
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    let done = json!({
+        "id": job_id, "lease": claimed.body["job"]["lease"], "bytes": 10, "logs": [], "error": null,
+        "sha256": "a".repeat(64), "locked_until": until,
+    });
+    assert_eq!(
+        as_agent(&app, &agent, "/api/agent/jobs/finish", done)
+            .await
+            .status,
+        StatusCode::NO_CONTENT
+    );
+    let snapshots = call(&app, "GET", "/api/snapshots", Some(&cookie), None).await;
+    let snapshot = &snapshots.body["items"][0];
+    assert!(snapshot["locked_until"].is_string(), "{snapshot}");
+    let path = format!("/api/snapshots/{}", snapshot["id"].as_str().unwrap());
+
+    // Deleting is refused while locked, and retention leaves it alone.
+    let locked = call(&app, "DELETE", &path, Some(&cookie), None).await;
+    assert_eq!(locked.status, StatusCode::CONFLICT, "{}", locked.body);
+    assert_eq!(locked.body["error"], "snapshot_locked");
+    sqlx::query("UPDATE snapshots SET expires_at = now() - interval '1 day'")
+        .execute(&db)
+        .await
+        .unwrap();
+    // Once the lock has ended the delete goes through.
+    sqlx::query("UPDATE snapshots SET locked_until = now() - interval '1 minute'")
+        .execute(&db)
+        .await
+        .unwrap();
+    let freed = call(&app, "DELETE", &path, Some(&cookie), None).await;
+    assert_eq!(freed.status, StatusCode::OK, "{}", freed.body);
+}
+
+#[sqlx::test]
 async fn backup_restore_and_delete_flow_through_the_agent(db: PgPool) {
     let app = router(db.clone());
     let cookie = admin(&app).await;
@@ -977,6 +1097,23 @@ async fn backup_restore_and_delete_flow_through_the_agent(db: PgPool) {
     .await;
     assert_eq!(detail.body["status"], "completed");
     assert_eq!(detail.body["logs"][0]["message"], "dumping");
+    assert_eq!(detail.body["logs_hidden"], false);
+    // A viewer sees the job but not the output of the database tools.
+    let viewer =
+        json!({ "name": "V", "email": "v@example.com", "password": PASSWORD, "role": "viewer" });
+    call(&app, "POST", "/api/users", Some(&cookie), Some(viewer)).await;
+    let viewer_cookie = login(&app, "v@example.com", PASSWORD).await.cookie.unwrap();
+    let seen = call(
+        &app,
+        "GET",
+        &format!("/api/jobs/{job_id}?after=0"),
+        Some(&viewer_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(seen.body["status"], "completed");
+    assert_eq!(seen.body["logs"], json!([]));
+    assert_eq!(seen.body["logs_hidden"], true);
     let snapshots = call(&app, "GET", "/api/snapshots", Some(&cookie), None).await;
     let snapshot = &snapshots.body["items"][0];
     assert_eq!(
@@ -3693,11 +3830,25 @@ async fn fake_smtp_with_subjects() -> (
     std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     std::sync::Arc<std::sync::Mutex<Vec<String>>>,
 ) {
+    let (port, seen, subjects, _) = fake_smtp_full().await;
+    (port, seen, subjects)
+}
+
+/// Like `fake_smtp_with_subjects`, and a fourth list of the attachment headers it saw and the
+/// first line of each body that starts with `%PDF`, plain or base64.
+async fn fake_smtp_full() -> (
+    u16,
+    std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+) {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let log = seen.clone();
     let subjects = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let subject_log = subjects.clone();
+    let parts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let part_log = parts.clone();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move {
@@ -3705,6 +3856,7 @@ async fn fake_smtp_with_subjects() -> (
             let (stream, _) = listener.accept().await.unwrap();
             let log = log.clone();
             let subject_log = subject_log.clone();
+            let part_log = part_log.clone();
             tokio::spawn(async move {
                 let (read, mut write) = stream.into_split();
                 let mut lines = BufReader::new(read).lines();
@@ -3719,6 +3871,13 @@ async fn fake_smtp_with_subjects() -> (
                         } else {
                             if let Some(subject) = line.strip_prefix("Subject: ") {
                                 subject_log.lock().unwrap().push(format!("{to}: {subject}"));
+                            }
+                            if line.starts_with("Content-Disposition: attachment")
+                                || line.starts_with("Content-Type: application/pdf")
+                                || line.starts_with("JVBERi0")
+                                || line.starts_with("%PDF-")
+                            {
+                                part_log.lock().unwrap().push(line.clone());
                             }
                             continue;
                         }
@@ -3741,7 +3900,7 @@ async fn fake_smtp_with_subjects() -> (
             });
         }
     });
-    (port, seen, subjects)
+    (port, seen, subjects, parts)
 }
 
 #[sqlx::test]

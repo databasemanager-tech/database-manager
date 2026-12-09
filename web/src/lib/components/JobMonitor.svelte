@@ -14,6 +14,7 @@
 	let job = $state<Job>();
 	let lines = $state<string[]>([]);
 	let error = $state('');
+	let hidden = $state(false);
 
 	$effect(() => {
 		const id = jobId;
@@ -26,13 +27,14 @@
 		async function load() {
 			if (finished) return;
 			try {
-				let reply: Job & { logs: JobLine[] };
+				let reply: Job & { logs: JobLine[]; logs_hidden?: boolean };
 				// A full page means more lines are waiting.
 				do {
-					reply = await request<Job & { logs: JobLine[] }>('GET', `/jobs/${id}?after=${after}`);
+					reply = await request<Job & { logs: JobLine[]; logs_hidden?: boolean }>('GET', `/jobs/${id}?after=${after}`);
 					if (stopped) return;
 					error = '';
 					job = reply;
+					hidden = !!reply.logs_hidden;
 					if (reply.logs.length) {
 						after = reply.logs[reply.logs.length - 1].id;
 						lines = [...lines, ...reply.logs.map((l) => `[${l.level}] ${l.message}`)];
@@ -74,7 +76,11 @@
 		{/if}
 	</div>
 	{#if job.error}<p class="mb-2 rounded-lg border border-bad p-3 text-sm">{job.error}</p>{/if}
+	{#if hidden}
+		<p class="rounded-lg border border-line p-3 text-sm text-dim">{t('jobs.logHidden')}</p>
+	{:else}
 	<LogViewer lines={lines.length ? lines : [t(job.status === 'pending' ? 'jobs.waiting' : 'jobs.noLog')]} label={t('action.log')} />
+	{/if}
 {:else if !error}
 	<p class="text-sm text-dim">{t('login.checking')}</p>
 {/if}

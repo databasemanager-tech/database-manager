@@ -242,8 +242,30 @@ fn newest_matching(secret: &DatabaseSecret, query: &str) -> Result<Option<Timest
     found
 }
 
+/// A `mongos` has no oplog of its own, and the shards' logs cannot be joined into one point in
+/// time, so incremental backups of a sharded cluster are refused; full backups work.
+fn refuse_sharded(secret: &DatabaseSecret) -> Result<()> {
+    let hello = client(secret)?
+        .database("admin")
+        .run_command(doc! { "hello": 1 })
+        .run()
+        .map_err(|e| format!("cannot reach MongoDB: {}", e.kind))?;
+    not_mongos(&hello)
+}
+
+fn not_mongos(hello: &Document) -> Result<()> {
+    if hello.get_str("msg") == Ok("isdbgrid") {
+        return Err(
+            "incremental backups do not support a sharded cluster (mongos): use full backups"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 /// Where the oplog ends now. A replica set writes to it at least every few seconds.
 pub fn current(secret: &DatabaseSecret) -> Result<Timestamp> {
+    refuse_sharded(secret)?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
     // A short window first: the oplog of a busy server is large.
     for minutes in [1, 60] {
@@ -407,6 +429,13 @@ fn run(client: &Client, database: &str, command: &Document) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mongos_is_refused_and_a_replica_set_is_not() {
+        let refused = not_mongos(&doc! { "msg": "isdbgrid" }).unwrap_err();
+        assert!(refused.to_string().contains("sharded cluster"));
+        assert!(not_mongos(&doc! { "isWritablePrimary": true, "setName": "rs0" }).is_ok());
+    }
 
     /// `{ ns: namespace, o: {}, ts: Timestamp(seconds, ordinal) }`
     fn document(namespace: &str, seconds: u32, ordinal: u32) -> Vec<u8> {

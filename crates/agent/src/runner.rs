@@ -12,7 +12,7 @@ use tokio::{runtime::Handle, task};
 use crate::{
     Result, basebackup,
     binlog::{self, Position},
-    engines, manifest,
+    engines, lock, manifest,
     oplog::{self, Timestamp},
     pipeline,
     progress::Progress,
@@ -201,6 +201,7 @@ pub struct Output {
     pub result: Option<String>,
     pub position_from: Option<String>,
     pub position_to: Option<String>,
+    pub locked_until: Option<String>,
 }
 
 /// What an incremental backup takes instead of a dump.
@@ -390,7 +391,12 @@ pub async fn run(state: &State, job: Job, progress: Progress) -> Result<Output> 
             Ok(Output::default())
         }
         Task::TestDestination { destination } => {
-            store(state, &destination).await?.0.test().await?;
+            let (opened, secret) = store(state, &destination).await?;
+            opened.test().await?;
+            // The test file is not locked (it could not be removed); the bucket is checked instead.
+            if lock::wanted(&secret)?.is_some() {
+                lock::bucket_ready(&secret).await?;
+            }
             progress.log("ok", "wrote, read and deleted a test file");
             Ok(Output::default())
         }
@@ -408,7 +414,12 @@ pub async fn run(state: &State, job: Job, progress: Progress) -> Result<Output> 
         } => {
             backup_key(&object_key)?;
             let (database, _tunnel) = database(state, &sealed, ssh.as_ref(), &progress).await?;
-            let (store, _) = store(state, &destination).await?;
+            let (store, storage_secret) = store(state, &destination).await?;
+            // A destination that asks for Object Lock never receives an unlocked backup.
+            let lock = lock::wanted(&storage_secret)?;
+            if lock.is_some() {
+                lock::bucket_ready(&storage_secret).await?;
+            }
             let database = std::sync::Arc::new(database);
             let looked = database.clone();
             let (named, key) = (name.clone(), object_key.clone());
@@ -498,10 +509,25 @@ pub async fn run(state: &State, job: Job, progress: Progress) -> Result<Output> 
             match finished {
                 Ok(sha256) => {
                     sink.commit().await?;
+                    let locked_until = match &lock {
+                        Some(lock) => match lock::protect(&storage_secret, &object_key, lock).await
+                        {
+                            Ok(until) => Some(until),
+                            Err(error) => {
+                                // Unlocked, it would pass for protected: take it back.
+                                let _ = store.delete(&object_key).await;
+                                return Err(error);
+                            }
+                        },
+                        None => None,
+                    };
                     if let (Some(from), Some(to)) = (&unfinished, &manifest) {
                         std::fs::rename(from, to)?;
                     }
                     progress.log("ok", format!("stored {object_key}"));
+                    if let Some(until) = &locked_until {
+                        progress.log("ok", format!("locked until {until}"));
+                    }
                     let positions = chain
                         .to
                         .as_deref()
@@ -518,6 +544,7 @@ pub async fn run(state: &State, job: Job, progress: Progress) -> Result<Output> 
                         result: None,
                         position_from: chain.from,
                         position_to: chain.to,
+                        locked_until,
                     })
                 }
                 Err(error) => {

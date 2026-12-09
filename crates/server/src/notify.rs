@@ -191,15 +191,40 @@ async fn public_addresses(url: &Url) -> Result<Vec<SocketAddr>, String> {
 
 /// The error text is safe to store and show: it never contains an address or a password.
 pub async fn mail(app: &AppState, to: &str, subject: &str, message: &str) -> Result<(), String> {
-    use lettre::{AsyncTransport, Message, message::header::ContentType};
+    mail_with(app, to, subject, message, None).await
+}
+
+/// `attachment` is a PDF: its file name and bytes.
+pub async fn mail_with(
+    app: &AppState,
+    to: &str,
+    subject: &str,
+    message: &str,
+    attachment: Option<(String, Vec<u8>)>,
+) -> Result<(), String> {
+    use lettre::{
+        AsyncTransport, Message,
+        message::{Attachment, MultiPart, SinglePart, header::ContentType},
+    };
     let smtp = app.config.smtp.as_ref().ok_or("e-mail is not set up")?;
-    let mail = Message::builder()
+    let builder = Message::builder()
         .from(smtp.from.clone())
         .to(to.parse().map_err(|_| "invalid address".to_owned())?)
-        .subject(subject)
-        .header(ContentType::TEXT_PLAIN)
-        .body(message.to_owned())
-        .map_err(|_| "cannot build the message".to_owned())?;
+        .subject(subject);
+    let mail = match attachment {
+        None => builder
+            .header(ContentType::TEXT_PLAIN)
+            .body(message.to_owned()),
+        Some((name, bytes)) => builder.multipart(
+            MultiPart::mixed()
+                .singlepart(SinglePart::plain(message.to_owned()))
+                .singlepart(Attachment::new(name).body(
+                    bytes,
+                    ContentType::parse("application/pdf").expect("a valid type"),
+                )),
+        ),
+    }
+    .map_err(|_| "cannot build the message".to_owned())?;
     match smtp.transport.send(mail).await {
         Ok(_) => Ok(()),
         Err(error) if error.is_permanent() => Err("rejected by the mail server".into()),

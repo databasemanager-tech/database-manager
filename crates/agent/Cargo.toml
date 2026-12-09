@@ -1,10 +1,11 @@
 [package]
 name = "dbm-agent"
-version = "0.4.5"
+version = "0.4.14"
 edition = "2024"
 
 [dependencies]
 age = "0.12.1"
+base64 = "0.22"
 bzip2 = "0.6.1"
 dbm-shared = { version = "0.4.3", path = "../shared" }
 flate2 = "1.1.11"

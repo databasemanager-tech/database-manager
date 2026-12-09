@@ -31,6 +31,7 @@ Done:
 - [x] Redis, Elasticsearch and OpenSearch
 - [x] Incremental backups for MySQL, MariaDB, MongoDB and PostgreSQL
 - [x] Key rotation and agent revocation
+- [x] Immutable backups with S3 Object Lock
 
 Planned:
 
@@ -133,6 +134,15 @@ slow links (tested down to 800 kbit/s) are ridden out. If the link drops for goo
 the unfinished file stays as `<name>.part`; the next backup to that folder removes ones a day
 old. On S3 it stays as an incomplete multipart upload, so add a lifecycle rule that aborts
 those after a day or two.
+
+### Immutable backups
+
+On an S3 destination, choose Governance or Compliance and a number of days. Each new backup is
+locked for that long, so it cannot be deleted or changed, by anyone in Compliance mode. The
+bucket must have been created with Object Lock; the agent checks it and fails the backup (and
+removes the file) if the lock cannot be set. Compliance cannot be undone, even by the S3 account
+owner, and the storage is billed until the lock ends. Locked backups cannot be deleted in
+the app and are skipped by retention until then. Needs agent 0.4.13 or later.
 
 A restore downloads the whole backup file and checks it before touching the database, so
 the agent needs that much free space in its temporary folder (`/tmp` in the container, or

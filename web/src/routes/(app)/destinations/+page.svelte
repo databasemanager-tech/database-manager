@@ -1,4 +1,5 @@
 <script lang="ts">
+	import Icon from '#lib/components/Icon.svelte';
 	import IconButton from '#lib/components/IconButton.svelte';
 	import { onMount } from 'svelte';
 	import { request, type Agent, type Destination, type Queued } from '#lib/api/http.ts';
@@ -110,7 +111,7 @@
 
 <DataTable label={t('nav.destinations')} columns={[t('col.name'), t('col.type'), t('col.target'), t('col.via'), ...(canOperate() ? [t('col.actions')] : [])]} rows={destinations}>
 	{#snippet cell(d, i)}
-		{#if i === 0}<strong>{d.name}</strong>
+		{#if i === 0}<strong>{d.name}</strong>{#if d.lock_mode}<span class="ml-2 inline-flex items-center gap-1 text-xs text-dim" title={t(`lock.${d.lock_mode}Desc`)}><Icon name="shield" size={14} />{t('lock.badge', { days: d.lock_days })}</span>{/if}
 		{:else if i === 1}<span class="inline-flex items-center gap-2"><BrandIcon name={kinds[d.kind].brand} />{kinds[d.kind].label}</span>
 		{:else if i === 2}<code class="text-xs break-all">{d.kind === 's3' ? `${d.endpoint || 'AWS'} · s3://${d.bucket}/${d.prefix}` : `${d.endpoint}/${d.bucket ? `${d.bucket}/` : ''}${d.prefix}`}</code>
 		{:else if i === 3}{d.agent}

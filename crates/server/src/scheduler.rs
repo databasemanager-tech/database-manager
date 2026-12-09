@@ -83,6 +83,9 @@ const IDLE: &str = "NOT EXISTS (SELECT 1 FROM jobs j WHERE j.snapshot_id = s.id
     AND (j.status IN ('pending', 'running')
          OR (j.kind = 'delete_snapshot' AND j.created_at > now() - interval '6 hours')))";
 
+/// No Object Lock still holds the snapshot, so the storage will let it go.
+const UNLOCKED: &str = "(s.locked_until IS NULL OR s.locked_until <= now())";
+
 async fn retention(app: &AppState) -> Result<(), Error> {
     // Days and months. The newest backup of a database in a destination always stays. A chain
     // goes only as a whole, newest increment first, and the newest chain never.
@@ -96,7 +99,7 @@ async fn retention(app: &AppState) -> Result<(), Error> {
                          AND (c.expires_at IS NULL OR c.expires_at > now()))
          AND NOT EXISTS (SELECT 1 FROM snapshots c WHERE c.parent_id = s.id)
          AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.parent_id = s.id AND j.status IN ('pending', 'running'))
-         AND {IDLE} LIMIT 100"
+         AND {IDLE} AND {UNLOCKED} LIMIT 100"
     )))
     .fetch_all(&app.sys)
     .await?;
@@ -104,7 +107,7 @@ async fn retention(app: &AppState) -> Result<(), Error> {
     // Grandfather-father-son: the newest backup of each of the last N days, weeks and months.
     let rotated: Vec<(Uuid, Uuid)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "WITH s AS (
-             SELECT s.id, s.tenant_id, s.created_at, s.created_at AT TIME ZONE c.timezone AS local, c.id AS config,
+             SELECT s.id, s.tenant_id, s.created_at, s.locked_until, s.created_at AT TIME ZONE c.timezone AS local, c.id AS config,
                     c.keep_daily, c.keep_weekly, c.keep_monthly
              FROM snapshots s JOIN backup_configs c ON c.id = s.backup_config_id
              -- Chains cannot use this rotation.
@@ -124,7 +127,7 @@ async fn retention(app: &AppState) -> Result<(), Error> {
              AND NOT (s.in_day = 1 AND s.day <= s.keep_daily)
              AND NOT (s.in_week = 1 AND s.week <= s.keep_weekly)
              AND NOT (s.in_month = 1 AND s.month <= s.keep_monthly)
-             AND {IDLE} LIMIT 100"
+             AND {IDLE} AND {UNLOCKED} LIMIT 100"
     )))
     .fetch_all(&app.sys)
     .await?;

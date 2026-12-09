@@ -197,6 +197,8 @@ pub struct Detail {
     #[serde(flatten)]
     job: Row,
     logs: Vec<Line>,
+    /// A viewer does not get the lines: they hold the output of the database tools.
+    logs_hidden: bool,
 }
 
 #[derive(Deserialize)]
@@ -223,14 +225,23 @@ pub async fn get(
         .fetch_optional(&app.db)
         .await?
         .ok_or(Error::NotFound)?;
-    let logs = sqlx::query_as(
-        "SELECT id, level, message FROM job_logs WHERE job_id = $1 AND id > $2 ORDER BY id LIMIT 500",
-    )
-    .bind(id)
-    .bind(query.after)
-    .fetch_all(&app.db)
-    .await?;
-    Ok(Json(Detail { job, logs }))
+    let logs_hidden = me.require_operator().is_err();
+    let logs = if logs_hidden {
+        Vec::new()
+    } else {
+        sqlx::query_as(
+            "SELECT id, level, message FROM job_logs WHERE job_id = $1 AND id > $2 ORDER BY id LIMIT 500",
+        )
+        .bind(id)
+        .bind(query.after)
+        .fetch_all(&app.db)
+        .await?
+    };
+    Ok(Json(Detail {
+        job,
+        logs,
+        logs_hidden,
+    }))
 }
 
 pub async fn cancel(
@@ -655,11 +666,15 @@ pub async fn finish(
         let sha256 = sha256.ok_or(Error::Invalid("sha256"))?;
         let manifest = body.manifest.as_deref().filter(|m| m.len() <= 128);
         let position = |p: &Option<String>| p.clone().filter(|p| p.len() <= 255);
+        // Only a time the agent could have set; anything else counts as no lock.
+        let locked_until = body.locked_until.as_deref().filter(|t| {
+            OffsetDateTime::parse(t, &time::format_description::well_known::Rfc3339).is_ok()
+        });
         // An increment joins its parent's chain; a full backup with a position starts one.
         sqlx::query(
             "INSERT INTO snapshots (id, job_id, backup_config_id, server_name, database_name, destination_id,
                                     object_key, size, sha256, compression, key_id, manifest, expires_at, engine,
-                                    parent_id, chain_id, position_from, position_to, tenant_id)
+                                    parent_id, chain_id, position_from, position_to, tenant_id, locked_until)
              SELECT new.id, j.id, j.backup_config_id, j.target, j.database_name, j.destination_id, j.object_key,
                     j.bytes, $2, j.compression, j.key_id, $3,
                     CASE c.retention_unit
@@ -672,7 +687,7 @@ pub async fn finish(
                              THEN (SELECT p.chain_id FROM snapshots p WHERE p.id = j.parent_id)
                          WHEN $5::text IS NOT NULL THEN new.id
                     END,
-                    $4, $5, j.tenant_id
+                    $4, $5, j.tenant_id, $6::timestamptz
              FROM (SELECT uuidv7() AS id) new, jobs j LEFT JOIN backup_configs c ON c.id = j.backup_config_id
              LEFT JOIN database_servers s ON s.id = j.server_id WHERE j.id = $1",
         )
@@ -681,6 +696,7 @@ pub async fn finish(
         .bind(manifest)
         .bind(position(&body.position_from))
         .bind(position(&body.position_to))
+        .bind(locked_until)
         .execute(&mut *tx)
         .await?;
     }

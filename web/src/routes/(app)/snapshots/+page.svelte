@@ -1,4 +1,5 @@
 <script lang="ts">
+	import Icon from '#lib/components/Icon.svelte';
 	import IconButton from '#lib/components/IconButton.svelte';
 	import { onMount } from 'svelte';
 	import { resolve } from '$app/paths';
@@ -62,7 +63,7 @@
 			{#if s.parent_id}<span class="block text-xs text-dim">{t('type.incremental')}</span>{/if}
 		{:else if i === 2}{s.destination}
 		{:else if i === 3}{bytes(s.size)}
-		{:else if i === 4}{s.expires_at ? dateTime(s.expires_at) : '-'}
+		{:else if i === 4}{s.expires_at ? dateTime(s.expires_at) : '-'}{#if s.locked_until && new Date(s.locked_until) > new Date()}<span class="mt-1 flex items-center gap-1 text-xs text-dim"><Icon name="shield" size={14} />{t('lock.until', { date: dateTime(s.locked_until) })}</span>{/if}
 		{:else}<IconButton icon="eye" label={t('snapshots.open')} href={resolve(`snapshots/${s.id}`)} />{/if}
 	{/snippet}
 </DataTable>

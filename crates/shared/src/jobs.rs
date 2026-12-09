@@ -189,6 +189,10 @@ pub struct StorageSecret {
     pub domain: String,
     /// FTP over TLS.
     pub tls: bool,
+    /// S3 Object Lock for new backups: empty (off), `governance` or `compliance`.
+    pub lock_mode: String,
+    /// Days each new backup stays locked.
+    pub lock_days: u32,
 }
 
 /// Plaintext of a sealed SSH secret, used to reach a database through a bastion.
@@ -368,6 +372,9 @@ pub struct Finish {
     /// An incremental backup could not continue its parent: a full one is needed.
     #[serde(default)]
     pub chain_broken: bool,
+    /// RFC 3339 time until which the stored file cannot be deleted (S3 Object Lock).
+    #[serde(default)]
+    pub locked_until: Option<String>,
 }
 
 #[cfg(test)]

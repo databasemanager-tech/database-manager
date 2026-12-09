@@ -4,6 +4,7 @@ mod binlog;
 mod engines;
 mod ftp;
 mod helper;
+mod lock;
 mod manifest;
 mod oplog;
 mod pipeline;
@@ -329,6 +330,7 @@ async fn execute(api: &Api, state: &State, job: Job) {
         position_from: output.position_from,
         position_to: output.position_to,
         chain_broken,
+        locked_until: output.locked_until,
     };
     // Losing this message would leave the job to expire, so try a few times.
     for attempt in 1..=5 {

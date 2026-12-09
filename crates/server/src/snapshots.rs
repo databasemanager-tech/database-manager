@@ -104,6 +104,21 @@ pub async fn queue_backup(
     .await?
     .ok_or(Error::NotFound)?;
 
+    // An agent from before Object Lock would store the backup without it, unnoticed.
+    let too_old: bool = sqlx::query_scalar(
+        "SELECT d.lock_mode <> '' AND NOT coalesce(
+             CASE WHEN a.version ~ '^[0-9]+\\.[0-9]+\\.[0-9]+$'
+                  THEN string_to_array(a.version, '.')::int[] >= ARRAY[0,4,13] END, false)
+         FROM destinations d, agents a WHERE d.id = $1 AND a.id = $2",
+    )
+    .bind(destination_id)
+    .bind(agent)
+    .fetch_one(&app.db)
+    .await?;
+    if too_old {
+        return Err(Error::Conflict("agent_lock_unsupported"));
+    }
+
     let now = OffsetDateTime::now_utc();
     let stamp = format!(
         "{:04}{:02}{:02}-{:02}{:02}{:02}",
@@ -177,12 +192,15 @@ pub struct Snapshot {
     /// Set while the last check failed; the next good check clears it.
     #[serde(with = "time::serde::rfc3339::option")]
     verify_failed_at: Option<OffsetDateTime>,
+    /// S3 Object Lock: the stored file cannot be deleted before this time.
+    #[serde(with = "time::serde::rfc3339::option")]
+    locked_until: Option<OffsetDateTime>,
 }
 
 const SELECT: &str = "SELECT s.id, s.server_name, s.database_name, d.name AS destination, d.agent_id, s.object_key,
     s.size, s.sha256, s.compression, s.engine, d.kind AS storage, s.created_at, s.expires_at, s.parent_id,
     (SELECT f.created_at FROM snapshots f WHERE f.id = s.chain_id AND s.parent_id IS NOT NULL) AS chain_started_at,
-    s.verified_at, s.verify_failed_at
+    s.verified_at, s.verify_failed_at, s.locked_until
     FROM snapshots s JOIN destinations d ON d.id = s.destination_id";
 
 #[derive(Deserialize)]
@@ -361,16 +379,22 @@ pub async fn queue_delete(
     id: Uuid,
     by: &str,
 ) -> Result<(Uuid, String), Error> {
-    let (server, destination_id, agent, object_key): (String, Uuid, Uuid, String) = sqlx::query_as(
-        "SELECT s.server_name, s.destination_id, d.agent_id, s.object_key
-         FROM snapshots s JOIN destinations d ON d.id = s.destination_id
-         WHERE s.id = $1 AND s.tenant_id = $2",
-    )
-    .bind(id)
-    .bind(tenant)
-    .fetch_optional(&app.db)
-    .await?
-    .ok_or(Error::NotFound)?;
+    let (server, destination_id, agent, object_key, locked): (String, Uuid, Uuid, String, bool) =
+        sqlx::query_as(
+            "SELECT s.server_name, s.destination_id, d.agent_id, s.object_key,
+                    coalesce(s.locked_until > now(), false)
+             FROM snapshots s JOIN destinations d ON d.id = s.destination_id
+             WHERE s.id = $1 AND s.tenant_id = $2",
+        )
+        .bind(id)
+        .bind(tenant)
+        .fetch_optional(&app.db)
+        .await?
+        .ok_or(Error::NotFound)?;
+    // The storage would refuse (or keep the data); retention tries again once the lock ends.
+    if locked {
+        return Err(Error::Conflict("snapshot_locked"));
+    }
     // Without it the increments after it could not be restored.
     let followed: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM snapshots WHERE parent_id = $1)

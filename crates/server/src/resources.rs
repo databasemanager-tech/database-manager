@@ -360,6 +360,8 @@ pub struct Destination {
     virtual_host: Option<bool>,
     public_endpoint: Option<String>,
     username: Option<String>,
+    lock_mode: String,
+    lock_days: i32,
 }
 
 pub async fn list_destinations(
@@ -368,7 +370,7 @@ pub async fn list_destinations(
 ) -> Result<Json<Vec<Destination>>, Error> {
     let rows = sqlx::query_as(
         "SELECT d.id, d.name, d.kind, d.agent_id, a.name AS agent, d.endpoint, d.bucket, d.prefix,
-                d.region, d.virtual_host, d.public_endpoint, d.username
+                d.region, d.virtual_host, d.public_endpoint, d.username, d.lock_mode, d.lock_days
          FROM destinations d JOIN agents a ON a.id = d.agent_id
          WHERE d.tenant_id = $1 ORDER BY d.name LIMIT 500",
     )
@@ -408,9 +410,29 @@ pub struct Options {
     /// SFTP, FTP and SMB.
     #[serde(default)]
     username: Option<String>,
+    /// S3 Object Lock for new backups: empty, `governance` or `compliance`.
+    #[serde(default)]
+    lock_mode: String,
+    #[serde(default)]
+    lock_days: i32,
 }
 
 impl Options {
+    /// `kind` is the destination's: only S3 can lock.
+    fn check_lock(&self, kind: &str) -> Result<(), Error> {
+        let on = !self.lock_mode.is_empty();
+        let valid = match self.lock_mode.as_str() {
+            "" => self.lock_days == 0,
+            "governance" | "compliance" => (1..=3650).contains(&self.lock_days) && kind == "s3",
+            _ => false,
+        };
+        if valid || (!on && self.lock_days == 0) {
+            Ok(())
+        } else {
+            Err(Error::Invalid("lock"))
+        }
+    }
+
     fn check(&self) -> Result<(), Error> {
         field(self.region.as_deref().unwrap_or_default(), "endpoint")?;
         field(self.username.as_deref().unwrap_or_default(), "username")?;
@@ -436,6 +458,7 @@ pub async fn create_destination(
     if !["s3", "sftp", "ftp", "smb"].contains(&body.kind.as_str()) {
         return Err(Error::Invalid("kind"));
     }
+    body.options.check_lock(&body.kind)?;
     let limits = plan::limits(&app, me.tenant_id).await?;
     plan::allow(limits.storage.contains(&body.kind.as_str()), "plan_storage")?;
     let used = plan::usage(&app, me.tenant_id).await?.destinations;
@@ -444,8 +467,8 @@ pub async fn create_destination(
     require_agent_key(&app, me.tenant_id, body.agent_id).await?;
     sqlx::query(
         "INSERT INTO destinations (id, name, kind, agent_id, endpoint, bucket, prefix, secret, region,
-             virtual_host, public_endpoint, username, tenant_id)
-         VALUES ($1, $2, $12, $3, $4, $5, $6, $7, $8, $9, $10, $11, $13)",
+             virtual_host, public_endpoint, username, tenant_id, lock_mode, lock_days)
+         VALUES ($1, $2, $12, $3, $4, $5, $6, $7, $8, $9, $10, $11, $13, $14, $15)",
     )
     .bind(body.id)
     .bind(&name)
@@ -460,6 +483,8 @@ pub async fn create_destination(
     .bind(&body.options.username)
     .bind(&body.kind)
     .bind(me.tenant_id)
+    .bind(&body.options.lock_mode)
+    .bind(body.options.lock_days)
     .execute(&app.db)
     .await?;
     audit::record(
@@ -500,9 +525,9 @@ pub async fn update_destination(
     me.require_operator()?;
     let name = named(&body.name, "name")?;
     let mut tx = app.db.begin().await?;
-    let (bucket, prefix): (String, String) =
+    let (bucket, prefix, kind): (String, String, String) =
         sqlx::query_as(
-            "UPDATE destinations SET name = $2 WHERE id = $1 AND tenant_id = $3 RETURNING bucket, prefix",
+            "UPDATE destinations SET name = $2 WHERE id = $1 AND tenant_id = $3 RETURNING bucket, prefix, kind",
         )
             .bind(id)
             .bind(&name)
@@ -515,6 +540,7 @@ pub async fn update_destination(
         field(&storage.bucket, "bucket")?;
         field(&storage.prefix, "prefix")?;
         storage.options.check()?;
+        storage.options.check_lock(&kind)?;
         // Stored backups are found by their place: moving it would orphan them.
         if storage.bucket.trim() != bucket || storage.prefix.trim() != prefix {
             let used: bool = sqlx::query_scalar(
@@ -530,7 +556,7 @@ pub async fn update_destination(
         }
         sqlx::query(
             "UPDATE destinations SET endpoint = $2, bucket = $3, prefix = $4, secret = $5, region = $6,
-                 virtual_host = $7, public_endpoint = $8, username = $9
+                 virtual_host = $7, public_endpoint = $8, username = $9, lock_mode = $10, lock_days = $11
              WHERE id = $1",
         )
         .bind(id)
@@ -542,6 +568,8 @@ pub async fn update_destination(
         .bind(storage.options.virtual_host)
         .bind(&storage.options.public_endpoint)
         .bind(&storage.options.username)
+        .bind(&storage.options.lock_mode)
+        .bind(storage.options.lock_days)
         .execute(&mut *tx)
         .await?;
     }
