@@ -19,13 +19,22 @@ export default defineConfig({
 				mode: 'hash',
 				directives: {
 					'default-src': ['self'],
-					'script-src': ['self', 'https://challenges.cloudflare.com'],
-					'frame-src': ['https://challenges.cloudflare.com'],
-					'style-src': ['self'],
+					'script-src': [
+						'self',
+						'https://challenges.cloudflare.com',
+					],
+					'frame-src': [
+						'https://challenges.cloudflare.com',
+					],
+					'style-src': [
+						'self',
+					],
 					// style="" attributes in markup (SvelteKit's wrapper and route announcer).
 					'style-src-attr': ['unsafe-inline'],
 					'img-src': ['self', 'data:'],
-					'connect-src': ['self'],
+					'connect-src': [
+						'self',
+					],
 					'object-src': ['none'],
 					'base-uri': ['self'],
 					'form-action': ['self']

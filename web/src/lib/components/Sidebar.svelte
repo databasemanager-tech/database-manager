@@ -8,7 +8,7 @@
 	import UserMenu from './UserMenu.svelte';
 
 	let { collapsed = false, ontour }: { collapsed?: boolean; ontour: () => void } = $props();
-	const active = (href: string) => (href === '/' ? page.url.pathname === '/' : page.url.pathname.startsWith(href));
+	const active = (href: string) => (href === '/' || href === '/platform' ? page.url.pathname === href : page.url.pathname.startsWith(href));
 
 	const logo = asset('favicon.svg');
 </script>

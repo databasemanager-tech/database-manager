@@ -10,8 +10,9 @@
 		href,
 		danger = false,
 		pressed,
+		disabled,
 		onclick
-	}: { icon: IconName; label: string; href?: string; danger?: boolean; pressed?: boolean; onclick?: () => void } = $props();
+	}: { icon: IconName; label: string; href?: string; danger?: boolean; pressed?: boolean; disabled?: boolean; onclick?: () => void } = $props();
 
 	let trigger = $state<HTMLElement>();
 	let hint = $state<HTMLElement>();
@@ -57,6 +58,7 @@
 	class="btn size-10 px-0 {danger ? 'btn-danger' : ''} {pressed ? 'border-brand bg-muted' : ''}"
 	aria-label={label}
 	aria-pressed={pressed}
+	{disabled}
 	onclick={click}
 	onpointerenter={show}
 	onpointerleave={leave}

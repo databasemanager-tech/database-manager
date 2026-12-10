@@ -152,7 +152,7 @@ fn width(text: &str, size: f32, bold: bool) -> f32 {
     units * size / 1000.0
 }
 
-fn rupiah(n: i64) -> String {
+pub(crate) fn rupiah(n: i64) -> String {
     let digits = n.unsigned_abs().to_string();
     let mut out = String::new();
     for (i, c) in digits.chars().enumerate() {
@@ -232,7 +232,7 @@ fn wrap(text: &str, max: usize) -> Vec<String> {
     lines
 }
 
-fn what(i: &Invoice, id: bool) -> String {
+pub(crate) fn what(i: &Invoice, id: bool) -> String {
     match (&i.addon, i.qty) {
         (Some(kind), qty) => {
             let n = qty.unwrap_or(1);

@@ -48,7 +48,7 @@ pub struct Limits {
     /// Telegram and Mattermost alerts.
     pub alerts: bool,
     /// Channels of a plan without `alerts` that may still tell the team a backup failed
-    /// (Telegram only), so nobody pays just to learn their backups ran.
+    /// (e-mail, Slack or Telegram), so nobody pays just to learn their backups ran.
     pub failure_alerts: i64,
     /// Alerts by e-mail, on top of the chat services.
     pub email_alerts: bool,
@@ -136,14 +136,14 @@ impl Plan {
                 storage: &["s3"],
                 incremental: &[],
                 min_interval_minutes: 24 * 60,
-                max_retention_days: 14,
+                max_retention_days: 30,
                 gfs: false,
                 ssh_tunnel: false,
                 alerts: false,
                 failure_alerts: 1,
-                email_alerts: false,
+                email_alerts: true,
                 download_links: false,
-                audit_days: 14,
+                audit_days: 30,
                 audit_export: false,
             },
             Plan::Plus => Limits {
@@ -160,7 +160,7 @@ impl Plan {
                 ssh_tunnel: true,
                 alerts: true,
                 failure_alerts: 0,
-                email_alerts: false,
+                email_alerts: true,
                 download_links: true,
                 audit_days: 365,
                 audit_export: false,

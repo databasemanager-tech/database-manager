@@ -86,6 +86,7 @@ mod tests {
             "license.rs",
             "licenses.rs",
             "notify.rs",
+            "paddle.rs",
             "plan.rs",
             "platform.rs",
             "prices.rs",
@@ -93,6 +94,7 @@ mod tests {
             "reset.rs",
             "scheduler.rs",
             "signup.rs",
+            "stats.rs",
             "tenant.rs",
         ];
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");

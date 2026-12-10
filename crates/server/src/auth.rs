@@ -22,6 +22,9 @@ use crate::{AppState, Error, audit};
 const COOKIE: &str = "dbm_session";
 const SESSION_DAYS: i64 = 7;
 const MAX_FAILURES: u32 = 5;
+/// Failed sign-ins one address may make across all accounts. Looser than the per-account
+/// limit, as a whole office can share an address.
+const MAX_FAILURES_PER_IP: u32 = 50;
 const LOCK_WINDOW: Duration = Duration::from_secs(300);
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -97,14 +100,25 @@ impl LoginGuard {
 
     /// Counts a try before it is checked; `false` once there were too many.
     pub(crate) fn attempt(&self, key: &str) -> bool {
+        self.attempt_up_to(key, MAX_FAILURES)
+    }
+
+    fn attempt_up_to(&self, key: &str, max: u32) -> bool {
         let mut map = self.failures.lock().unwrap();
         map.retain(|_, (_, since)| since.elapsed() < LOCK_WINDOW);
         let (count, _) = map.entry(key.to_owned()).or_insert((0, Instant::now()));
-        if *count >= MAX_FAILURES {
+        if *count >= max {
             return false;
         }
         *count += 1;
         true
+    }
+
+    /// Takes back one counted try that turned out to be right.
+    fn release(&self, key: &str) {
+        if let Some((count, _)) = self.failures.lock().unwrap().get_mut(key) {
+            *count = count.saturating_sub(1);
+        }
     }
 
     pub(crate) fn clear(&self, key: &str) {
@@ -488,7 +502,8 @@ pub async fn login(
     }
     // Before any password work, so bots cost neither argon2 time nor lockouts of real users.
     check_human(&app, body.turnstile_token.as_deref(), "login", &ip).await?;
-    if !app.guard.attempt(&key) {
+    let from_ip = format!("login|{ip}");
+    if !app.guard.attempt(&key) || !app.guard.attempt_up_to(&from_ip, MAX_FAILURES_PER_IP) {
         return Err(Error::TooManyAttempts);
     }
 
@@ -542,6 +557,7 @@ pub async fn login(
         return Err(Error::Suspended);
     }
     app.guard.clear(&key);
+    app.guard.release(&from_ip);
     // The mails follow the language the person last used.
     if let Some(lang) = body.lang.as_deref() {
         sqlx::query("UPDATE users SET lang = $2 WHERE id = $1 AND lang <> $2")

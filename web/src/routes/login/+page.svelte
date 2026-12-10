@@ -160,7 +160,19 @@
 				<h1 class="text-2xl font-bold tracking-tight">{t(resetToken ? 'login.resetTitle' : forgot ? 'login.forgotTitle' : signup ? 'login.signup' : setup ? 'login.setup' : 'login.welcome')}</h1>
 				<p class="mt-1 mb-5 text-sm text-dim" data-enter>{t(resetToken ? 'login.resetHint' : forgot ? 'login.forgotHint' : signup ? 'login.signupHint' : setup ? 'login.setupHint' : 'login.hint')}</p>
 				{#if sent}
-					<p class="mb-3 flex items-center gap-2 rounded-lg border border-line p-3 text-sm text-ok" role="status"><Icon name="check" size={16} />{t(signup ? 'login.signupSent' : 'login.forgotSent')}</p>
+					<div class="mb-3 rounded-lg border border-line p-4 text-sm" role="status">
+						<p class="flex items-center gap-2 text-base font-semibold"><Icon name="send" class="text-ok" />{t('login.sentTitle')}</p>
+						<p class="mt-1 text-dim">{t(signup ? 'login.signupSent' : 'login.forgotSent')}</p>
+						<p class="mt-2 font-medium break-all">{t('login.sentTo', { email })}</p>
+						{#if signup}
+							<ol class="mt-3 list-decimal space-y-1 pl-5">
+								<li>{t('login.sentStep1')}</li>
+								<li>{t('login.sentStep2')}</li>
+								<li>{t('login.sentStep3')}</li>
+							</ol>
+						{/if}
+						<button type="button" class="mt-3 text-brand underline underline-offset-2" onclick={() => (sent = false)}>{t('login.sentAgain')}</button>
+					</div>
 				{:else}
 					{#if notice}<p class="mb-3 flex items-center gap-2 rounded-lg border border-line p-3 text-sm text-ok" role="status"><Icon name="check" size={16} />{notice}</p>{/if}
 

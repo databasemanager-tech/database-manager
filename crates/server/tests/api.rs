@@ -273,6 +273,28 @@ async fn repeated_failures_lock_the_login_and_are_audited(db: PgPool) {
 }
 
 #[sqlx::test]
+async fn one_address_cannot_try_account_after_account(db: PgPool) {
+    let app = router(db);
+    admin(&app).await;
+    // Right passwords do not use up the address's allowance.
+    for _ in 0..60 {
+        let reply = login(&app, "admin@example.com", PASSWORD).await;
+        assert_eq!(reply.status, StatusCode::OK);
+    }
+    for n in 0..50 {
+        let reply = login(&app, &format!("nobody{n}@example.com"), "wrong-password-1").await;
+        assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{n}");
+    }
+    for (email, password) in [
+        ("nobody50@example.com", "wrong-password-1"),
+        ("admin@example.com", PASSWORD),
+    ] {
+        let reply = login(&app, email, password).await;
+        assert_eq!(reply.status, StatusCode::TOO_MANY_REQUESTS, "{email}");
+    }
+}
+
+#[sqlx::test]
 async fn roles_are_enforced(db: PgPool) {
     let app = router(db);
     let cookie = admin(&app).await;
@@ -3960,17 +3982,11 @@ async fn email_alerts_go_out_through_the_operators_mail_server(db: PgPool) {
         public_url: None,
     };
     let master = MasterKey::parse("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=").unwrap();
-    let app = licensed(
-        db.clone(),
-        app(
-            AppState::new(db.clone(), config, Keypair::generate(), master)
-                .with_license_key(&license_keys().1),
-        ),
-    )
-    .layer(MockConnectInfo(std::net::SocketAddr::from((
-        [10, 0, 0, 1],
-        5000,
-    ))));
+    let state = AppState::new(db.clone(), config, Keypair::generate(), master)
+        .with_license_key(&license_keys().1);
+    let app = licensed(db.clone(), app(state)).layer(MockConnectInfo(std::net::SocketAddr::from(
+        ([10, 0, 0, 1], 5000),
+    )));
     let cookie = admin(&app).await; // Max
     let channels = "/api/notification-channels";
     let mail = |name: &str, to: &str| {

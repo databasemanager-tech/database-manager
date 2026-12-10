@@ -191,15 +191,17 @@ async fn public_addresses(url: &Url) -> Result<Vec<SocketAddr>, String> {
 
 /// The error text is safe to store and show: it never contains an address or a password.
 pub async fn mail(app: &AppState, to: &str, subject: &str, message: &str) -> Result<(), String> {
-    mail_with(app, to, subject, message, None).await
+    mail_with(app, to, subject, message, None, None).await
 }
 
-/// `attachment` is a PDF: its file name and bytes.
+/// `html` goes along as an alternative to `message`; `attachment` is a PDF: its file name and
+/// bytes.
 pub async fn mail_with(
     app: &AppState,
     to: &str,
     subject: &str,
     message: &str,
+    html: Option<String>,
     attachment: Option<(String, Vec<u8>)>,
 ) -> Result<(), String> {
     use lettre::{
@@ -211,18 +213,26 @@ pub async fn mail_with(
         .from(smtp.from.clone())
         .to(to.parse().map_err(|_| "invalid address".to_owned())?)
         .subject(subject);
-    let mail = match attachment {
-        None => builder
+    let alternative = html.map(|html| MultiPart::alternative_plain_html(message.to_owned(), html));
+    let mail = match (alternative, attachment) {
+        (None, None) => builder
             .header(ContentType::TEXT_PLAIN)
             .body(message.to_owned()),
-        Some((name, bytes)) => builder.multipart(
-            MultiPart::mixed()
-                .singlepart(SinglePart::plain(message.to_owned()))
-                .singlepart(Attachment::new(name).body(
-                    bytes,
-                    ContentType::parse("application/pdf").expect("a valid type"),
-                )),
-        ),
+        (Some(body), None) => builder.multipart(body),
+        (body, Some((name, bytes))) => {
+            let pdf = Attachment::new(name).body(
+                bytes,
+                ContentType::parse("application/pdf").expect("a valid type"),
+            );
+            let mixed = MultiPart::mixed();
+            builder.multipart(
+                match body {
+                    Some(body) => mixed.multipart(body),
+                    None => mixed.singlepart(SinglePart::plain(message.to_owned())),
+                }
+                .singlepart(pdf),
+            )
+        }
     }
     .map_err(|_| "cannot build the message".to_owned())?;
     match smtp.transport.send(mail).await {
@@ -285,13 +295,15 @@ fn open(app: &AppState, id: Uuid, sealed: &[u8]) -> Result<Secret, Error> {
 /// The due messages of one channel.
 struct Group {
     channel: Uuid,
+    #[allow(dead_code)] // read by the hosted build only
+    tenant: Uuid,
     sealed: Vec<u8>,
     messages: Vec<(i64, String)>,
 }
 
 /// Sends what is due. Claiming first means a slow service never causes a double send.
 pub async fn send_pending(app: &AppState) -> Result<(), Error> {
-    let due: Vec<(i64, String, Uuid, Vec<u8>)> = sqlx::query_as(
+    let due: Vec<(i64, String, Uuid, Uuid, Vec<u8>)> = sqlx::query_as(
         "UPDATE notifications n SET attempts = attempts + 1,
                 next_attempt_at = now() + make_interval(mins => attempts + 1)
          FROM notification_channels c
@@ -299,7 +311,7 @@ pub async fn send_pending(app: &AppState) -> Result<(), Error> {
              SELECT id FROM notifications
              WHERE sent_at IS NULL AND attempts < $1 AND next_attempt_at <= now()
              ORDER BY id LIMIT 20 FOR UPDATE SKIP LOCKED)
-         RETURNING n.id, n.message, c.id, c.secret",
+         RETURNING n.id, n.message, c.id, c.tenant_id, c.secret",
     )
     .bind(ATTEMPTS)
     .fetch_all(&app.sys)
@@ -307,11 +319,12 @@ pub async fn send_pending(app: &AppState) -> Result<(), Error> {
     // One slow service holds up only its own channel: channels go in parallel (a few at a
     // time), messages of one channel stay in order.
     let mut by_channel: Vec<Group> = Vec::new();
-    for (id, message, channel, sealed) in due {
+    for (id, message, channel, tenant, sealed) in due {
         match by_channel.iter_mut().find(|g| g.channel == channel) {
             Some(group) => group.messages.push((id, message)),
             None => by_channel.push(Group {
                 channel,
+                tenant,
                 sealed,
                 messages: vec![(id, message)],
             }),
@@ -321,10 +334,12 @@ pub async fn send_pending(app: &AppState) -> Result<(), Error> {
         .map(
             |Group {
                  channel,
+                 tenant,
                  sealed,
                  messages,
              }| async move {
                 let target = open(app, channel, &sealed)?;
+                let _ = tenant;
                 for (id, message) in messages {
                     let result = send(app, &target, &message).await;
                     if result.is_ok() {
@@ -442,7 +457,8 @@ async fn too_many_mail(app: &AppState, tenant: Uuid) -> Result<(), Error> {
     Ok(())
 }
 
-/// A plan without alerts may keep a few Telegram channels, so a failed backup is never silent.
+/// A plan without alerts may keep a few e-mail, Slack or Telegram channels, so a failed backup
+/// is never silent.
 async fn failure_alert_only(
     app: &AppState,
     tenant: Uuid,
@@ -453,7 +469,7 @@ async fn failure_alert_only(
     if limits.alerts {
         return Ok(());
     }
-    if kind != "telegram" || limits.failure_alerts == 0 {
+    if !["email", "slack", "telegram"].contains(&kind) || limits.failure_alerts == 0 {
         return Err(Error::PlanLimit("plan_alerts"));
     }
     let have: i64 = sqlx::query_scalar(
@@ -533,7 +549,7 @@ pub async fn update(
     if let Some((kind, ..)) = &replaced {
         failure_alert_only(&app, me.tenant_id, &limits, kind, Some(id)).await?;
     } else if !limits.alerts {
-        // Without a new secret the channel keeps its kind; a plan without alerts only edits Telegram.
+        // Without a new secret the channel keeps its kind; a plan without alerts only edits its failure kinds.
         let kind: Option<String> = sqlx::query_scalar(
             "SELECT kind FROM notification_channels WHERE id = $1 AND tenant_id = $2",
         )
@@ -670,12 +686,10 @@ pub async fn test(
     .fetch_optional(&app.db)
     .await?
     .ok_or(Error::NotFound)?;
-    let result = send(
-        &app,
-        &open(&app, id, &sealed)?,
-        crate::lang::alert_test(&lang),
-    )
-    .await;
+    let secret = open(&app, id, &sealed)?;
+    // The address may be a stranger's, and free accounts can send too: the daily cap per
+    // address keeps this button from flooding an inbox.
+    let result = send(&app, &secret, crate::lang::alert_test(&lang)).await;
     let error = result.err();
     record(&app, id, error.clone()).await?;
     let target = format!("notification {name} test message");

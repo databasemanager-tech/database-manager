@@ -20,6 +20,7 @@ export const nav: { group: Key | null; items: { href: string; label: Key; icon: 
 		{ href: '/users', label: 'nav.users', icon: 'users', admin: true },
 		{ href: '/audit', label: 'nav.audit', icon: 'shield', admin: true },
 		{ href: '/settings', label: 'nav.settings', icon: 'settings', admin: true },
-		{ href: '/platform', label: 'nav.platform', icon: 'server', platform: true }
+		{ href: '/platform', label: 'nav.platform', icon: 'server', platform: true },
+		{ href: '/platform/stats', label: 'nav.stats', icon: 'dashboard', platform: true }
 	] }
 ];

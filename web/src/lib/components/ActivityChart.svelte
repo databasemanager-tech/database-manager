@@ -9,7 +9,8 @@
 	import SplitTitle from './SplitTitle.svelte';
 
 	/** `data`: [succeeded, failed] per day, oldest first. `filter` is the colour picked by the user. */
-	let { data, filter = $bindable('') }: { data: number[][]; filter?: Series | '' } = $props();
+	let { data, filter = $bindable(''), title }: { data: number[][]; filter?: Series | ''; title?: string } = $props();
+	const heading = $derived(title ?? t('dashboard.activity'));
 
 	// Drawn top to bottom; failures sit on top where they stand out.
 	const series: { key: Series; index: number; color: string }[] = [
@@ -29,7 +30,7 @@
 
 <section class="card">
 	<div class="mb-3 flex flex-wrap items-baseline justify-between gap-2">
-		<SplitTitle text={t('dashboard.activity')} class="font-semibold" />
+		<SplitTitle text={heading} class="font-semibold" />
 		<p class="text-xs text-dim tabular-nums">
 			{#if hoverDay >= 0}
 				<strong class="text-ink">{day(hoverDay)}</strong>
@@ -77,7 +78,7 @@
 	</div>
 
 	<table class="sr-only">
-		<caption>{t('dashboard.activity')}</caption>
+		<caption>{heading}</caption>
 		<tbody>{#each data as [good, failed], i}<tr><th>{day(i)}</th><td>{good} {t('status.completed')}</td><td>{failed} {t('status.failed')}</td></tr>{/each}</tbody>
 	</table>
 </section>
