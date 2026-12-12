@@ -1,15 +1,29 @@
-//! Calls to the server, encrypted when a server key is pinned.
+//! Calls to the server, encrypted when a server key is pinned. Used by the agent and the CLI.
 
 use std::{
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use dbm_shared::{E2EE_PATH, E2eeInfo, e2ee};
-use reqwest::{Client, StatusCode, Url, header};
+use reqwest::{Client, Method, StatusCode, header};
 use serde::Serialize;
 
-use crate::Result;
+use crate::{E2EE_PATH, E2eeInfo, e2ee};
+
+pub use reqwest::Url;
+
+pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+/// Plain HTTP would expose the credential, so it is allowed only on loopback unless opted into.
+pub fn server_url(raw: &str, allow_insecure: bool) -> Result<Url> {
+    let url = Url::parse(raw)?;
+    let loopback = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+    match url.scheme() {
+        "https" => Ok(url),
+        "http" if loopback || allow_insecure => Ok(url),
+        _ => Err("DBM_SERVER_URL must use https (set DBM_ALLOW_INSECURE=true for a trusted private network)".into()),
+    }
+}
 
 pub struct Reply {
     pub status: u16,
@@ -56,7 +70,6 @@ impl Api {
             .await?)
     }
 
-    /// `server_key` encrypts the exchange; `None` sends it as ordinary TLS traffic.
     pub async fn post(
         &self,
         path: &str,
@@ -64,20 +77,48 @@ impl Api {
         bearer: Option<&str>,
         body: &impl Serialize,
     ) -> Result<Reply> {
-        let url = self.server.join(path)?;
         let body = serde_json::to_vec(body)?;
+        self.send(Method::POST, path, server_key, bearer, Some(body))
+            .await
+    }
+
+    pub async fn get(
+        &self,
+        path: &str,
+        server_key: Option<&[u8]>,
+        bearer: Option<&str>,
+    ) -> Result<Reply> {
+        self.send(Method::GET, path, server_key, bearer, None).await
+    }
+
+    /// `server_key` encrypts the exchange; `None` sends it as ordinary TLS traffic. A POST
+    /// without a body passes `None`.
+    pub async fn send(
+        &self,
+        method: Method,
+        path: &str,
+        server_key: Option<&[u8]>,
+        bearer: Option<&str>,
+        body: Option<Vec<u8>>,
+    ) -> Result<Reply> {
+        let url = self.server.join(path)?;
+        // A browser cannot send this to another origin; the server asks it of every change.
+        let mut builder = self
+            .client
+            .request(method.clone(), url)
+            .header("x-dbm-csrf", "1");
         let authorization = bearer.map_or_else(String::new, |token| format!("Bearer {token}"));
 
         let Some(server_key) = server_key else {
-            let mut request = self
-                .client
-                .post(url)
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(body);
-            if !authorization.is_empty() {
-                request = request.header(header::AUTHORIZATION, authorization);
+            if let Some(body) = body {
+                builder = builder
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(body);
             }
-            let response = request.send().await?;
+            if !authorization.is_empty() {
+                builder = builder.header(header::AUTHORIZATION, authorization);
+            }
+            let response = builder.send().await?;
             let status = response.status().as_u16();
             return Ok(Reply {
                 status,
@@ -86,19 +127,26 @@ impl Api {
         };
 
         let timestamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
-        let aad = e2ee::request_aad("POST", path, timestamp);
+        let aad = e2ee::request_aad(method.as_str(), path, timestamp);
         let gzip = self.server_gzip.load(Ordering::Relaxed);
-        let sealed = e2ee::seal_request(server_key, &aad, &authorization, &body, gzip)?;
-        let value = format!("1.{timestamp}.{}", e2ee::encode(&sealed.exchange.enc));
-        let response = self
-            .client
-            .post(url)
-            .header(e2ee::HEADER, value)
-            .header(e2ee::GZIP_HEADER, "1")
-            .header(header::CONTENT_TYPE, e2ee::CONTENT_TYPE)
-            .body(sealed.ciphertext)
-            .send()
-            .await?;
+        let sealed = e2ee::seal_request(
+            server_key,
+            &aad,
+            &authorization,
+            body.as_deref().unwrap_or_default(),
+            gzip,
+        )?;
+        let mut value = format!("1.{timestamp}.{}", e2ee::encode(&sealed.exchange.enc));
+        builder = builder.header(e2ee::GZIP_HEADER, "1");
+        // Without a body (a GET) the envelope travels in the header.
+        if body.is_some() {
+            builder = builder
+                .header(header::CONTENT_TYPE, e2ee::CONTENT_TYPE)
+                .body(sealed.ciphertext);
+        } else {
+            value = format!("{value}.{}", e2ee::encode(&sealed.ciphertext));
+        }
+        let response = builder.header(e2ee::HEADER, value).send().await?;
         let encrypted = response
             .headers()
             .get(header::CONTENT_TYPE)
@@ -125,7 +173,7 @@ impl Api {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dbm_shared::e2ee::Keypair;
+    use crate::e2ee::Keypair;
     use serde_json::json;
     use std::sync::{Arc, Mutex};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};

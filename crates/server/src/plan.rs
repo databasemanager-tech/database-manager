@@ -39,7 +39,8 @@ pub async fn usage(app: &AppState, tenant: Uuid) -> Result<Usage, Error> {
                      WHERE tenant_id = $1 AND agent_id IS NULL AND used_at IS NULL AND expires_at > now()),
                 (SELECT count(*) FROM database_servers WHERE tenant_id = $1),
                 (SELECT count(*) FROM destinations WHERE tenant_id = $1),
-                (SELECT count(*) FROM users WHERE tenant_id = $1)",
+                (SELECT count(*) FROM users WHERE tenant_id = $1)
+                  + (SELECT count(*) FROM memberships WHERE tenant_id = $1)",
     )
     .bind(tenant)
     .fetch_one(&app.db)

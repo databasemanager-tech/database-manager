@@ -1,23 +1,19 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { request, type AuditEntry, type AuditPage, type User } from '#lib/api/http.ts';
-	import DataTable from '#lib/components/DataTable.svelte';
+	import AuditTable from '#lib/components/AuditTable.svelte';
 	import DateFilter from '#lib/components/DateFilter.svelte';
 	import PageHeader from '#lib/components/PageHeader.svelte';
 	import Select from '#lib/components/Select.svelte';
-	import { device, network } from '#lib/client.ts';
 	import { toCsv } from '#lib/csv.ts';
 	import { bounds, emptyDate } from '#lib/daterange.ts';
 	import { zone } from '#lib/prefs.svelte.ts';
 	import { startOfDay } from '#lib/zone.ts';
 	import { errorText } from '#lib/errors.ts';
-	import { exactTime } from '#lib/format.ts';
-	import { t, type Key } from '#lib/i18n/index.svelte.ts';
-	import { messages } from '#lib/i18n/messages.ts';
+	import { t } from '#lib/i18n/index.svelte.ts';
 	import { live } from '#lib/events.ts';
 
 	const actions = ['login', 'backup', 'restore', 'create', 'update', 'delete', 'download'] as const;
-	const label = (action: string) => (`audit.${action}` in messages ? t(`audit.${action}` as Key) : action);
 
 	let date = $state(emptyDate());
 	let user = $state('');
@@ -116,30 +112,7 @@
 <p class="mb-2 text-sm text-bad empty:hidden" role="alert">{error}</p>
 <p class="mb-2 text-xs text-dim" role="status">{exportNote || t('audit.shown', { n: rows.length })}</p>
 
-<DataTable label={t('nav.audit')} columns={[t('audit.time'), t('audit.user'), t('audit.action'), t('col.target'), t('audit.from'), t('audit.result')]} rows={rows.map((r) => ({ ...r, id: String(r.id) }))}>
-	{#snippet cell(log, i)}
-		{#if i === 0}<span class="whitespace-nowrap">{exactTime(log.created_at)}</span>
-		{:else if i === 1}
-			<div>
-				<span class="block">{log.user_name}</span>
-				{#if log.user_email}<span class="block text-xs break-all text-dim">{log.user_email}</span>{/if}
-			</div>
-		{:else if i === 2}{label(log.action)}
-		{:else if i === 3}{log.target}
-		{:else if i === 4}
-			{@const kind = network(log.ip)}
-			<div class="whitespace-nowrap">
-				{#if kind !== 'console' && kind !== 'system'}<code class="block text-xs">{log.ip}</code>{/if}
-				<span class="block text-xs text-dim">{t(`audit.net.${kind}`)}</span>
-				{#if log.user_agent}<span class="block text-xs text-dim" title={log.user_agent}>{device(log.user_agent)}</span>{/if}
-			</div>
-		{:else}<span class="inline-flex rounded-full bg-muted px-2 py-0.5 text-xs font-medium {log.ok ? 'text-ok' : 'text-bad'}">{log.ok ? '✓' : '✕'} {t(log.ok ? 'status.completed' : 'status.failed')}</span>{/if}
-	{/snippet}
-</DataTable>
-
-{#if rows.some((r) => network(r.ip) === 'private')}
-	<p class="mt-2 text-xs text-dim">{t('audit.privateNote')}</p>
-{/if}
+<AuditTable label={t('nav.audit')} {rows} />
 
 {#if next}
 	<button type="button" class="btn mt-3" onclick={() => load(params, next)}>{t('action.more')}</button>

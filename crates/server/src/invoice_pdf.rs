@@ -52,7 +52,7 @@ const ID: Words = Words {
     description: "Deskripsi",
     period: "Periode",
     amount: "Jumlah",
-    subscription: "Langganan DB Manager Cloud",
+    subscription: "Langganan KeepProven Cloud",
     base: "Dasar pengenaan pajak",
     vat: "PPN",
     total: "Total dibayar",
@@ -82,7 +82,7 @@ const EN: Words = Words {
     description: "Description",
     period: "Period",
     amount: "Amount",
-    subscription: "DB Manager Cloud subscription",
+    subscription: "KeepProven Cloud subscription",
     base: "Subtotal before tax",
     vat: "VAT",
     total: "Total paid",
@@ -258,10 +258,10 @@ pub fn render(i: &Invoice, lang: &str) -> Vec<u8> {
     let w = if id { &ID } else { &EN };
     let mut p = Page::default();
 
-    let seller = i.seller.name.as_deref().unwrap_or("DB Manager");
+    let seller = i.seller.name.as_deref().unwrap_or("KeepProven");
     p.text(LEFT, 790.0, 16.0, true, false, seller);
     if i.seller.name.is_some() {
-        p.text(LEFT, 775.0, 9.0, false, true, "DB Manager");
+        p.text(LEFT, 775.0, 9.0, false, true, "KeepProven");
     }
     p.right(
         RIGHT,

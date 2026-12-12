@@ -85,7 +85,9 @@ mod tests {
             "lib.rs",
             "license.rs",
             "licenses.rs",
+            "notices.rs",
             "notify.rs",
+            "oauth.rs",
             "paddle.rs",
             "plan.rs",
             "platform.rs",
@@ -95,7 +97,9 @@ mod tests {
             "scheduler.rs",
             "signup.rs",
             "stats.rs",
+            "teams.rs",
             "tenant.rs",
+            "tokens.rs",
         ];
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut stray = Vec::new();

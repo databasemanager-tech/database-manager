@@ -250,7 +250,7 @@ fn skip_transaction_timeout(mut from: impl BufRead, to: &mut impl Write) -> std:
     Ok(())
 }
 
-fn psql(secret: &DatabaseSecret, sql: &str) -> Result<String> {
+pub fn psql(secret: &DatabaseSecret, sql: &str) -> Result<String> {
     let mut command = postgres("psql", secret, "postgres")?;
     command.args([
         "--no-psqlrc",
@@ -532,6 +532,21 @@ pub fn dump_increment(secret: &DatabaseSecret, files: &[String]) -> Result<Tool>
 
 /// A physical backup of a whole PostgreSQL cluster. Its manifest is left in `keep`;
 /// `since` is the parent's manifest for an incremental one.
+pub fn dump_wal(secret: &DatabaseSecret, slot: &str, endpos: &str) -> Result<Tool> {
+    let mut command = helper(helper::WAL_DUMP, secret, "", "")?;
+    command.env(helper::ARGS, serde_json::to_string(&(slot, endpos))?);
+    Ok(Tool::new(command, "write-ahead log fetch"))
+}
+
+pub fn collect_wal(secret: &DatabaseSecret, data: &Path) -> Result<Tool> {
+    let mut command = helper(helper::WAL_COLLECT, secret, "", "")?;
+    command
+        .env(helper::ARGS, serde_json::to_string(data)?)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null());
+    Ok(Tool::new(command, "write-ahead log unpack"))
+}
+
 pub fn dump_cluster(secret: &DatabaseSecret, keep: &Path, since: Option<&Path>) -> Result<Tool> {
     let mut command = helper(helper::BASE_DUMP, secret, "", "")?;
     command.env(helper::ARGS, serde_json::to_string(&(keep, since))?);

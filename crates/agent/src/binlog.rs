@@ -203,7 +203,7 @@ pub fn dump(secret: &DatabaseSecret, files: &[String], mut out: impl Write) -> R
     pack(folder.path(), files, &mut out)
 }
 
-fn pack(folder: &Path, files: &[String], out: &mut impl Write) -> Result<()> {
+pub(crate) fn pack(folder: &Path, files: &[String], out: &mut impl Write) -> Result<()> {
     for name in files {
         let mut file = File::open(folder.join(name))?;
         let size = file.metadata()?.len();
@@ -214,7 +214,7 @@ fn pack(folder: &Path, files: &[String], out: &mut impl Write) -> Result<()> {
     Ok(())
 }
 
-fn unpack(folder: &Path, input: &mut impl BufRead) -> Result<Vec<PathBuf>> {
+pub(crate) fn unpack(folder: &Path, input: &mut impl BufRead) -> Result<Vec<PathBuf>> {
     let mut paths = Vec::new();
     loop {
         let mut header = String::new();

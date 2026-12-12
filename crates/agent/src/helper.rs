@@ -5,7 +5,7 @@ use std::{env, path::PathBuf, process::ExitCode};
 
 use dbm_shared::jobs::DatabaseSecret;
 
-use crate::{Result, basebackup, binlog, engines, oplog, redis, search};
+use crate::{Result, basebackup, binlog, engines, oplog, redis, search, wal};
 
 pub const TASK: &str = "DBM_HELPER";
 pub const SECRET: &str = "DBM_HELPER_SECRET";
@@ -24,6 +24,8 @@ pub const BINLOG_DUMP: &str = "binlog-dump";
 pub const BINLOG_APPLY: &str = "binlog-apply";
 pub const OPLOG_APPLY: &str = "oplog-apply";
 pub const BASE_DUMP: &str = "base-dump";
+pub const WAL_DUMP: &str = "wal-dump";
+pub const WAL_COLLECT: &str = "wal-collect";
 pub const PG_RESTORE_OLD: &str = "pg-restore-old";
 
 fn task(task: &str) -> Result<()> {
@@ -62,6 +64,14 @@ fn task(task: &str) -> Result<()> {
         BASE_DUMP => {
             let (keep, since): (PathBuf, Option<PathBuf>) = serde_json::from_str(&env::var(ARGS)?)?;
             basebackup::dump(&secret, &keep, since.as_deref(), std::io::stdout().lock())
+        }
+        WAL_DUMP => {
+            let (slot, endpos): (String, String) = serde_json::from_str(&env::var(ARGS)?)?;
+            wal::dump(&secret, &slot, &endpos, std::io::stdout().lock())
+        }
+        WAL_COLLECT => {
+            let data: PathBuf = serde_json::from_str(&env::var(ARGS)?)?;
+            wal::collect(&data, std::io::stdin().lock())
         }
         PG_RESTORE_OLD => {
             engines::restore_to_old(&secret, &env::var(NAME)?, std::io::stdin().lock())

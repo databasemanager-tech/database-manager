@@ -5,13 +5,13 @@ first sale; until then the order page and the signed contract take precedence.
 
 ## What a license is
 
-A license key unlocks an edition on one installation: one DB Manager server and the agents
+A license key unlocks an edition on one installation: one KeepProven server and the agents
 connected to it. The key names the licensee, the edition and the end date, and is signed by
 databasemanager-tech. It is checked offline; the installation never contacts us.
 
 ## Commercial Starter
 
-- Bought per year from a DB Manager cloud account, paid through Midtrans.
+- Bought per year from a KeepProven cloud account, paid through Paddle.
 - Valid for 365 days. Buying again before the end adds a year to the end date.
 - No automatic renewal.
 
@@ -30,7 +30,7 @@ changed. Nothing is deleted.
 
 - Using one key on more than one installation.
 - Changing the software to skip the license check, or sharing a key outside the licensee.
-- Offering DB Manager to others as a hosted service, which the source license (FSL-1.1-ALv2)
+- Offering KeepProven to others as a hosted service, which the source license (FSL-1.1-ALv2)
   does not allow either.
 
 A key cannot be revoked early; it is valid until its end date.

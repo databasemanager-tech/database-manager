@@ -1,4 +1,5 @@
 //! The bell: how far each person has read the finished jobs, the same on every device.
+//! Both queries touch only the signed-in account, which may belong to another team.
 
 use axum::{Json, extract::State};
 use serde::{Deserialize, Serialize};
@@ -15,7 +16,7 @@ pub struct Read {
 pub async fn get(State(app): State<AppState>, Auth(me): Auth) -> Result<Json<Read>, Error> {
     let read_at = sqlx::query_scalar("SELECT notices_read_at FROM users WHERE id = $1")
         .bind(me.id)
-        .fetch_one(&app.db)
+        .fetch_one(&app.sys)
         .await?;
     Ok(Json(Read { read_at }))
 }
@@ -33,7 +34,7 @@ pub async fn mark(
     )
     .bind(me.id)
     .bind(body.read_at)
-    .fetch_one(&app.db)
+    .fetch_one(&app.sys)
     .await?;
     Ok(Json(Read { read_at }))
 }

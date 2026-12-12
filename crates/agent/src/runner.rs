@@ -7,7 +7,7 @@ use dbm_shared::{
     jobs::{DatabaseSecret, Job, Sealed, SshSecret, StorageSecret, Task, WHOLE, is_backup_key},
 };
 use serde::de::DeserializeOwned;
-use tokio::{runtime::Handle, task};
+use tokio::{io::AsyncReadExt, runtime::Handle, task};
 
 use crate::{
     Result, basebackup,
@@ -18,7 +18,7 @@ use crate::{
     progress::Progress,
     ssh::Tunnel,
     state::State,
-    storage,
+    storage, wal,
 };
 
 /// Opens a secret sealed to this agent. A server cannot read it, and cannot move it
@@ -169,8 +169,11 @@ impl Kept {
 
 /// Unpacks a cluster's chain beside the target, so the result moves into place at once.
 fn restore_cluster(
+    secret: &DatabaseSecret,
     name: &str,
     parts: Vec<(String, String, tempfile::NamedTempFile)>,
+    log: bool,
+    until: Option<String>,
     progress: &Progress,
 ) -> Result<()> {
     let root = basebackup::root()?;
@@ -179,13 +182,26 @@ fn restore_cluster(
         .prefix(".dbm-restore-")
         .tempdir_in(&root)
         .map_err(|e| format!("cannot write in DBM_PGDATA_ROOT: {e}"))?;
-    let mut folders = Vec::with_capacity(parts.len());
+    let mut folders: Vec<PathBuf> = Vec::with_capacity(parts.len());
     for (at, (compression, identity, file)) in parts.into_iter().enumerate() {
-        let folder = work.path().join(format!("part{at}"));
         progress.log("info", format!("unpacking backup {} of the chain", at + 1));
-        let tool = basebackup::unpack(&folder)?;
+        let tool = match folders.first() {
+            Some(full) if log => engines::collect_wal(secret, full)?,
+            _ => {
+                let folder = work.path().join(format!("part{at}"));
+                let tool = basebackup::unpack(&folder)?;
+                folders.push(folder);
+                tool
+            }
+        };
         pipeline::restore(tool, &compression, &identity, file.reopen()?, progress)?;
-        folders.push(folder);
+    }
+    if log {
+        wal::recover(&folders[0], until.as_deref())?;
+        progress.log(
+            "info",
+            "PostgreSQL replays the log when this folder is first started",
+        );
     }
     progress.log("info", "building the data directory");
     basebackup::combine(&folders, work.path(), &target)?;
@@ -202,6 +218,7 @@ pub struct Output {
     pub position_from: Option<String>,
     pub position_to: Option<String>,
     pub locked_until: Option<String>,
+    pub covered_until: Option<String>,
 }
 
 /// What an incremental backup takes instead of a dump.
@@ -212,6 +229,8 @@ enum Take {
     Oplog { since: String, to: String },
     /// PostgreSQL blocks changed since the backup with this manifest.
     Blocks(PathBuf),
+    /// PostgreSQL write-ahead log up to this position.
+    Wal { slot: String, endpos: String },
 }
 
 /// Where a backup sits in the database's log.
@@ -223,6 +242,8 @@ struct Chain {
     to: Option<String>,
     /// The server a full MySQL backup is dumped from; its position is read from the dump.
     server: Option<String>,
+    /// For a write-ahead log increment: restorable up to this moment.
+    covered: Option<String>,
 }
 
 /// Looked up before the dump starts.
@@ -232,6 +253,7 @@ fn chain(
     object_key: &str,
     track: bool,
     since: Option<&str>,
+    wal: Option<&str>,
 ) -> Result<Chain> {
     if !track && since.is_none() {
         return Ok(Chain::default());
@@ -241,6 +263,25 @@ fn chain(
     }
     // A PostgreSQL position is the object whose manifest the next increment needs.
     if secret.engine == "postgresql" {
+        if let Some(slot) = wal {
+            let Some(since) = since else {
+                return Ok(Chain {
+                    to: Some(wal::start(secret, slot)?),
+                    ..Chain::default()
+                });
+            };
+            let span = wal::span(secret, slot, since)?;
+            return Ok(Chain {
+                take: Some(Take::Wal {
+                    slot: slot.into(),
+                    endpos: span.endpos,
+                }),
+                from: Some(since.into()),
+                to: Some(span.to),
+                covered: Some(span.covered),
+                server: None,
+            });
+        }
         let take = match since {
             Some(parent) => {
                 let manifest = basebackup::manifest_path(parent)?;
@@ -259,6 +300,7 @@ fn chain(
             from: since.map(Into::into),
             to: Some(object_key.into()),
             server: None,
+            covered: None,
         });
     }
     let mongo = secret.engine == "mongodb";
@@ -279,6 +321,7 @@ fn chain(
             from: Some(since.into()),
             to: Some(to),
             server: None,
+            covered: None,
         });
     }
     if mongo {
@@ -318,6 +361,43 @@ fn trusted(
         }
     }
     Ok(())
+}
+
+/// Locks a file just stored, when its destination asks for that.
+async fn protect(
+    store: &storage::Store,
+    secret: &StorageSecret,
+    object_key: &str,
+    lock: Option<&lock::Lock>,
+    progress: &Progress,
+) -> Result<Option<String>> {
+    let Some(lock) = lock else { return Ok(None) };
+    match lock::protect(secret, object_key, lock).await {
+        Ok(until) => {
+            progress.log("ok", format!("locked until {until}"));
+            Ok(Some(until))
+        }
+        Err(error) => {
+            // Unlocked, it would pass for protected: take it back.
+            let _ = store.delete(object_key).await;
+            Err(error)
+        }
+    }
+}
+
+/// Uploads a file from disk in pieces, so it is never held in memory.
+async fn send(sink: &mut storage::Sink, path: &std::path::Path, progress: &Progress) -> Result<()> {
+    let mut file = tokio::fs::File::open(path).await?;
+    loop {
+        progress.check()?;
+        let mut part = vec![0; 1 << 20];
+        let read = file.read(&mut part).await?;
+        if read == 0 {
+            return Ok(());
+        }
+        part.truncate(read);
+        sink.write(part).await?;
+    }
 }
 
 /// Downloads a stored file whole and checks it, so a database never sees part of a bad one.
@@ -411,6 +491,7 @@ pub async fn run(state: &State, job: Job, progress: Progress) -> Result<Output> 
             ssh,
             track,
             since,
+            wal,
         } => {
             backup_key(&object_key)?;
             let (database, _tunnel) = database(state, &sealed, ssh.as_ref(), &progress).await?;
@@ -424,7 +505,8 @@ pub async fn run(state: &State, job: Job, progress: Progress) -> Result<Output> 
             let looked = database.clone();
             let (named, key) = (name.clone(), object_key.clone());
             let mut chain = task::spawn_blocking(move || {
-                chain(&looked, &named, &key, track, since.as_deref()).map_err(Kept::from)
+                let (since, wal) = (since.as_deref(), wal.as_deref());
+                chain(&looked, &named, &key, track, since, wal).map_err(Kept::from)
             })
             .await?
             .map_err(Kept::into_error)?;
@@ -451,7 +533,7 @@ pub async fn run(state: &State, job: Job, progress: Progress) -> Result<Output> 
             // A whole PostgreSQL cluster: its manifest is kept only once the upload is.
             let cluster = database.engine == "postgresql" && name == WHOLE;
             let incremental = matches!(take, Some(Take::Blocks(_)));
-            let manifest = cluster
+            let manifest = (cluster && !matches!(take, Some(Take::Wal { .. })))
                 .then(|| basebackup::manifest_path(&object_key))
                 .transpose()?;
             let unfinished = manifest.as_ref().map(|path| path.with_extension("part"));
@@ -469,6 +551,7 @@ pub async fn run(state: &State, job: Job, progress: Progress) -> Result<Output> 
                         Some(keep) => engines::dump_cluster(&database, keep, Some(parent)),
                         None => Err("increments continue a whole cluster only".into()),
                     },
+                    Some(Take::Wal { slot, endpos }) => engines::dump_wal(&database, slot, endpos),
                     None => match &writes {
                         Some(keep) => engines::dump_cluster(&database, keep, None),
                         None => engines::dump(&database, &name, track),
@@ -509,25 +592,18 @@ pub async fn run(state: &State, job: Job, progress: Progress) -> Result<Output> 
             match finished {
                 Ok(sha256) => {
                     sink.commit().await?;
-                    let locked_until = match &lock {
-                        Some(lock) => match lock::protect(&storage_secret, &object_key, lock).await
-                        {
-                            Ok(until) => Some(until),
-                            Err(error) => {
-                                // Unlocked, it would pass for protected: take it back.
-                                let _ = store.delete(&object_key).await;
-                                return Err(error);
-                            }
-                        },
-                        None => None,
-                    };
+                    let locked_until = protect(
+                        &store,
+                        &storage_secret,
+                        &object_key,
+                        lock.as_ref(),
+                        &progress,
+                    )
+                    .await?;
                     if let (Some(from), Some(to)) = (&unfinished, &manifest) {
                         std::fs::rename(from, to)?;
                     }
                     progress.log("ok", format!("stored {object_key}"));
-                    if let Some(until) = &locked_until {
-                        progress.log("ok", format!("locked until {until}"));
-                    }
                     let positions = chain
                         .to
                         .as_deref()
@@ -545,6 +621,7 @@ pub async fn run(state: &State, job: Job, progress: Progress) -> Result<Output> 
                         position_from: chain.from,
                         position_to: chain.to,
                         locked_until,
+                        covered_until: chain.covered,
                     })
                 }
                 Err(error) => {
@@ -647,6 +724,8 @@ pub async fn run(state: &State, job: Job, progress: Progress) -> Result<Output> 
             // A whole cluster is written to a folder; no database is connected to.
             if whole {
                 let shared = progress.clone();
+                // Changed blocks are combined; write-ahead log is replayed by PostgreSQL.
+                let log = replays.iter().any(|(link, ..)| link.to.contains('|'));
                 blocking(move || {
                     let mut parts = vec![(compression, identity, temporary)];
                     parts.extend(
@@ -654,7 +733,7 @@ pub async fn run(state: &State, job: Job, progress: Progress) -> Result<Output> 
                             .into_iter()
                             .map(|(link, key, file)| (link.compression, key, file)),
                     );
-                    restore_cluster(&name, parts, &shared).map_err(text)
+                    restore_cluster(&secret, &name, parts, log, until, &shared).map_err(text)
                 })
                 .await?;
                 progress.log("ok", "restore completed");
@@ -722,6 +801,46 @@ pub async fn run(state: &State, job: Job, progress: Progress) -> Result<Output> 
             .await?;
             progress.log("ok", "restore completed");
             Ok(Output::default())
+        }
+        Task::DropSlot {
+            database: sealed,
+            ssh,
+            slot,
+        } => {
+            let (secret, _tunnel) = database(state, &sealed, ssh.as_ref(), &progress).await?;
+            blocking(move || wal::drop_slot(&secret, &slot).map_err(text)).await?;
+            progress.log("ok", "replication slot removed");
+            Ok(Output::default())
+        }
+        Task::CopySnapshot {
+            source,
+            destination,
+            object_key,
+            sha256,
+        } => {
+            backup_key(&object_key)?;
+            let (from, _) = store(state, &source).await?;
+            let (to, secret) = store(state, &destination).await?;
+            // The copy is locked as its own destination asks.
+            let lock = lock::wanted(&secret)?;
+            if lock.is_some() {
+                lock::bucket_ready(&secret).await?;
+            }
+            // Checked against the record before it is stored again.
+            let file = fetch(&from, &object_key, &sha256, &progress).await?;
+            progress.log("info", format!("copying {object_key}"));
+            let mut sink = to.sink(&object_key).await?;
+            if let Err(error) = send(&mut sink, file.path(), &progress).await {
+                let _ = tokio::time::timeout(Duration::from_secs(30), sink.abort()).await;
+                return Err(error);
+            }
+            sink.commit().await?;
+            let locked_until = protect(&to, &secret, &object_key, lock.as_ref(), &progress).await?;
+            progress.log("ok", format!("stored a copy of {object_key}"));
+            Ok(Output {
+                locked_until,
+                ..Output::default()
+            })
         }
         Task::DeleteSnapshot {
             destination,

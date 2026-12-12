@@ -9,10 +9,12 @@ import { session } from '#lib/session.svelte.ts';
 const adminOnly = ['/users', '/audit', '/settings', '/notifications'];
 
 export async function load({ url }) {
-	const { user, platform_admin, timezone, lang } = await request<AuthState>('GET', '/auth/state');
+	const { user, platform_admin, timezone, lang, legal_url, sso_url } = await request<AuthState>('GET', '/auth/state');
 	session.user = user;
 	session.platform = platform_admin;
-	if (!user) redirect(307, resolve('login'));
+	// The hosted service (it has legal pages) greets a stranger with its prices, not a login form.
+	// A plain string: the self-hosted copy has no pricing route, and never takes this branch.
+	if (!user) redirect(307, legal_url && url.pathname === '/' && sso_url !== url.origin ? '/pricing' : resolve('login'));
 	applyTimezone(timezone);
 	if (lang) setLocale(lang);
 	if (!platform_admin && url.pathname.startsWith('/platform')) redirect(307, resolve('/(app)'));

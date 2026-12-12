@@ -35,11 +35,16 @@ pub async fn reset_password(db: &PgPool, email: &str, password: &str) -> Result<
             admins.join(", ")
         ));
     };
-    sqlx::query("DELETE FROM sessions WHERE user_id = $1")
-        .bind(id)
-        .execute(&mut *tx)
-        .await
-        .map_err(fail)?;
+    for table in [
+        "DELETE FROM sessions WHERE user_id = $1",
+        "DELETE FROM api_tokens WHERE user_id = $1",
+    ] {
+        sqlx::query(table)
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(fail)?;
+    }
     let target = format!("password of {email} reset from the server console");
     audit::record(&mut *tx, None, "update", &target, "console", true)
         .await

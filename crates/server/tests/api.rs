@@ -3977,7 +3977,7 @@ async fn email_alerts_go_out_through_the_operators_mail_server(db: PgPool) {
             )
             .port(port)
             .build(),
-            from: "DB Manager <alerts@dbm.example>".parse().unwrap(),
+            from: "KeepProven <alerts@dbm.example>".parse().unwrap(),
         }),
         public_url: None,
     };
@@ -4530,7 +4530,7 @@ fn mail_app(
             )
             .port(smtp_port)
             .build(),
-            from: "DB Manager <alerts@dbm.example>".parse().unwrap(),
+            from: "KeepProven <alerts@dbm.example>".parse().unwrap(),
         }),
         public_url: Some("https://dbm.example".into()),
     };
@@ -7891,4 +7891,507 @@ async fn the_recovery_report_reads_the_gaps_between_backups_and_the_restore_time
     let missing = format!("/api/reports/recovery/{}/targets", uuid::Uuid::new_v4());
     let missing = call(&app, "PUT", &missing, Some(&cookie), Some(json!({}))).await;
     assert_eq!(missing.status, StatusCode::NOT_FOUND);
+}
+
+#[sqlx::test]
+async fn a_backup_is_copied_to_other_storage_and_removed_from_every_one(db: PgPool) {
+    let state = state_for(db.clone(), false, Keypair::generate());
+    let app = licensed(db.clone(), app(state.clone()));
+    let cookie = admin(&app).await;
+    let agent = enroll(&app, &cookie, "a1").await;
+    let (server, primary, backup) = add_resources(&app, &cookie, &agent).await;
+    let second = uuid::Uuid::new_v4().to_string();
+    let body = json!({
+        "id": second, "name": "offsite", "agent_id": agent.id, "endpoint": "http://s3b", "bucket": "b2", "prefix": "",
+        "secret": sealed_for(&agent, &second, "destination", r#"{"secret_key":"other"}"#),
+    });
+    let made = call(&app, "POST", "/api/destinations", Some(&cookie), Some(body)).await;
+    assert_eq!(made.status, StatusCode::CREATED);
+    sqlx::query(
+        "INSERT INTO notification_channels (name, kind, target, secret, events, tenant_id)
+         SELECT 'c', 'telegram', 't', '\\x01', '{backup_failed}', id FROM tenants",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+
+    let entry = |copies: Vec<&str>| {
+        json!({ "name": "nightly", "server_id": server, "database_name": "shop", "destination_id": primary,
+            "compression": "zstd", "level": 3, "replica_ids": copies })
+    };
+    let save = |copies: Vec<&str>| {
+        let body = entry(copies);
+        let path = format!("/api/backups/{backup}");
+        let (app, cookie) = (&app, &cookie);
+        async move { call(app, "PUT", &path, Some(cookie), Some(body)).await }
+    };
+    // An agent that cannot copy, the main destination again, or an unknown one.
+    assert_eq!(
+        save(vec![&second]).await.body["error"],
+        "agent_copy_unsupported"
+    );
+    sqlx::query("UPDATE agents SET version = '0.5.0'")
+        .execute(&db)
+        .await
+        .unwrap();
+    assert_eq!(save(vec![&primary]).await.body["error"], "replicas");
+    let unknown = uuid::Uuid::new_v4().to_string();
+    assert_eq!(save(vec![&unknown]).await.body["error"], "replicas");
+    assert_eq!(save(vec![&second]).await.status, StatusCode::NO_CONTENT);
+    let listed = call(&app, "GET", "/api/backups", Some(&cookie), None).await;
+    assert_eq!(listed.body[0]["replica_ids"], json!([second]));
+
+    let run = format!("/api/backups/{backup}/run");
+    assert_eq!(
+        call(&app, "POST", &run, Some(&cookie), None).await.status,
+        StatusCode::OK
+    );
+    finish_next(&app, &agent, json!({ "manifest": "m" })).await;
+    let copies = "SELECT count(*) FROM jobs WHERE kind = 'copy_snapshot'";
+    state.schedule_once().await;
+    state.schedule_once().await;
+    assert_eq!(count(&db, copies).await, 1);
+
+    // A failed copy is told and waits a day.
+    let job = finish_next(&app, &agent, json!({ "error": "no route", "sha256": null })).await;
+    assert_eq!(job["task"]["kind"], "copy_snapshot");
+    assert_eq!(job["task"]["source"]["id"], primary.as_str());
+    assert_eq!(job["task"]["destination"]["id"], second.as_str());
+    assert_eq!(count(&db, "SELECT count(*) FROM notifications").await, 1);
+    state.schedule_once().await;
+    assert_eq!(count(&db, copies).await, 1);
+    sqlx::query("UPDATE jobs SET created_at = now() - interval '2 days'")
+        .execute(&db)
+        .await
+        .unwrap();
+    state.schedule_once().await;
+    finish_next(&app, &agent, json!({ "sha256": null })).await;
+    assert_eq!(count(&db, "SELECT count(*) FROM snapshot_copies").await, 1);
+    state.schedule_once().await;
+    assert_eq!(count(&db, copies).await, 2);
+
+    let listed = call(&app, "GET", "/api/snapshots", Some(&cookie), None).await;
+    let snapshot = listed.body["items"][0]["id"].as_str().unwrap().to_owned();
+    assert_eq!(listed.body["items"][0]["copy_names"], json!(["offsite"]));
+
+    // Restored from the copy; nowhere that holds no copy.
+    let restore = format!("/api/snapshots/{snapshot}/restore");
+    let from = |id: &str| json!({ "server_id": server, "database_name": "shop_copy", "destination_id": id });
+    let refused = call(&app, "POST", &restore, Some(&cookie), Some(from(&unknown))).await;
+    assert_eq!(refused.body["error"], "copy");
+    let accepted = call(&app, "POST", &restore, Some(&cookie), Some(from(&second))).await;
+    assert_eq!(accepted.status, StatusCode::OK, "{}", accepted.body);
+    let job = finish_next(&app, &agent, json!({ "sha256": null })).await;
+    assert_eq!(job["task"]["destination"]["id"], second.as_str());
+
+    // The copy goes first, then the main file, then the record.
+    let path = format!("/api/snapshots/{snapshot}");
+    let deleted = call(&app, "DELETE", &path, Some(&cookie), None).await;
+    assert_eq!(deleted.status, StatusCode::OK);
+    let job = finish_next(&app, &agent, json!({ "sha256": null })).await;
+    assert_eq!(job["task"]["destination"]["id"], second.as_str());
+    assert_eq!(count(&db, "SELECT count(*) FROM snapshots").await, 1);
+    let job = finish_next(&app, &agent, json!({ "sha256": null })).await;
+    assert_eq!(job["task"]["destination"]["id"], primary.as_str());
+    assert_eq!(count(&db, "SELECT count(*) FROM snapshots").await, 0);
+
+    // A plan without copies refuses them.
+    let lower = "DELETE FROM license";
+    sqlx::query(lower).execute(&db).await.unwrap();
+    assert_eq!(save(vec![&second]).await.body["error"], "plan_replicas");
+}
+
+#[sqlx::test]
+async fn a_cluster_followed_by_its_log_can_be_restored_to_a_moment(db: PgPool) {
+    let state = state_for(db.clone(), false, Keypair::generate());
+    let app = licensed(db.clone(), app(state.clone()));
+    let cookie = admin(&app).await;
+    let agent = enroll(&app, &cookie, "a1").await;
+    let (server, destination, _) = add_resources(&app, &cookie, &agent).await;
+    let body = json!({ "name": "cluster", "server_id": server, "database_name": "_all",
+        "destination_id": destination, "compression": "zstd", "level": 3 });
+    let made = call(&app, "POST", "/api/backups", Some(&cookie), Some(body)).await;
+    assert_eq!(made.status, StatusCode::CREATED, "{}", made.body);
+    let listed = call(&app, "GET", "/api/backups", Some(&cookie), None).await;
+    let id_of = |listed: &Value, name: &str| {
+        let found = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["name"] == name);
+        found.unwrap()["id"].as_str().unwrap().to_owned()
+    };
+    let full = id_of(&listed.body, "cluster");
+    let follow =
+        |name: &str, base: &str, wal: bool| json!({ "name": name, "base_id": base, "wal": wal });
+
+    // Only a whole PostgreSQL cluster has a log to follow; `shop` is one database.
+    let other = id_of(&listed.body, "nightly");
+    let body = follow("no", &other, true);
+    let refused = call(&app, "POST", "/api/backups", Some(&cookie), Some(body)).await;
+    assert_eq!(refused.body["error"], "base");
+
+    let body = follow("log", &full, true);
+    let made = call(&app, "POST", "/api/backups", Some(&cookie), Some(body)).await;
+    assert_eq!(made.status, StatusCode::CREATED, "{}", made.body);
+    // Changed blocks and log cannot share a chain.
+    for wal in [false, true] {
+        let body = follow("second", &full, wal);
+        let refused = call(&app, "POST", "/api/backups", Some(&cookie), Some(body)).await;
+        assert_eq!(refused.body["error"], "wal_follower");
+    }
+    let listed = call(&app, "GET", "/api/backups", Some(&cookie), None).await;
+    let log = id_of(&listed.body, "log");
+    let slot = format!("dbm_{}", log.replace('-', ""));
+
+    let run = format!("/api/backups/{log}/run");
+    let old = call(&app, "POST", &run, Some(&cookie), None).await;
+    assert_eq!(old.body["error"], "agent_wal_unsupported");
+    sqlx::query("UPDATE agents SET version = '0.5.0'")
+        .execute(&db)
+        .await
+        .unwrap();
+
+    // With no chain yet the full backup runs, and is told which slot keeps the log.
+    let queued = call(&app, "POST", &run, Some(&cookie), None).await;
+    assert_eq!(queued.status, StatusCode::OK, "{}", queued.body);
+    let job = finish_next(
+        &app,
+        &agent,
+        json!({ "manifest": "m", "position_to": "7|0/10" }),
+    )
+    .await;
+    assert_eq!(job["task"]["wal"], slot.as_str());
+    assert!(job["task"]["since"].is_null());
+
+    call(&app, "POST", &run, Some(&cookie), None).await;
+    let job = finish_next(
+        &app,
+        &agent,
+        json!({ "manifest": "m", "position_from": "7|0/10", "position_to": "7|0/20",
+            "covered_until": "2000-01-01T00:00:00Z" }),
+    )
+    .await;
+    assert_eq!(job["task"]["since"], "7|0/10");
+    let key = job["task"]["object_key"].as_str().unwrap();
+    assert!(key.contains(".wal."), "{key}");
+    // The increment is dated by what it can restore.
+    let covered = "SELECT count(*) FROM snapshots WHERE created_at = '2000-01-01Z'";
+    assert_eq!(count(&db, covered).await, 1);
+    sqlx::query("UPDATE snapshots SET created_at = '1999-01-01Z' WHERE parent_id IS NULL")
+        .execute(&db)
+        .await
+        .unwrap();
+
+    let snapshot: uuid::Uuid =
+        sqlx::query_scalar("SELECT id FROM snapshots WHERE parent_id IS NOT NULL")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    let restore = format!("/api/snapshots/{snapshot}/restore");
+    let at = |until: &str| json!({ "server_id": server, "database_name": "back", "until": until });
+    let outside = at("2001-01-01T00:00:00Z");
+    let refused = call(&app, "POST", &restore, Some(&cookie), Some(outside)).await;
+    assert_eq!(refused.body["error"], "until");
+    let inside = at("1999-06-01T12:30:00Z");
+    let accepted = call(&app, "POST", &restore, Some(&cookie), Some(inside)).await;
+    assert_eq!(accepted.status, StatusCode::OK, "{}", accepted.body);
+    let job = finish_next(&app, &agent, json!({ "sha256": null })).await;
+    assert_eq!(job["task"]["until"], "1999-06-01 12:30:00");
+
+    // Removing the entry lets the database server go of its log.
+    let path = format!("/api/backups/{log}");
+    let removed = call(&app, "DELETE", &path, Some(&cookie), None).await;
+    assert_eq!(removed.status, StatusCode::NO_CONTENT, "{}", removed.body);
+    let job = finish_next(&app, &agent, json!({ "sha256": null })).await;
+    assert_eq!(job["task"]["kind"], "drop_slot");
+    assert_eq!(job["task"]["slot"], slot.as_str());
+
+    // A plan without point-in-time recovery refuses it.
+    let lower = "DELETE FROM license";
+    sqlx::query(lower).execute(&db).await.unwrap();
+    let body = follow("again", &full, true);
+    let refused = call(&app, "POST", "/api/backups", Some(&cookie), Some(body)).await;
+    let error = refused.body["error"].as_str().unwrap();
+    assert!(error.starts_with("plan_"), "{error}");
+}
+
+#[sqlx::test]
+async fn an_api_token_acts_as_its_owner_on_the_listed_routes_only(db: PgPool) {
+    let state = state_for(db.clone(), false, Keypair::generate());
+    let app = licensed(db.clone(), app(state.clone()));
+    let cookie = admin(&app).await;
+    let make = |days: i64| json!({ "name": "ci", "days": days });
+    let refused = call(
+        &app,
+        "POST",
+        "/api/api-tokens",
+        Some(&cookie),
+        Some(make(400)),
+    )
+    .await;
+    assert_eq!(refused.body["error"], "days");
+    let made = call(
+        &app,
+        "POST",
+        "/api/api-tokens",
+        Some(&cookie),
+        Some(make(30)),
+    )
+    .await;
+    assert_eq!(made.status, StatusCode::CREATED, "{}", made.body);
+    let token = made.body["token"].as_str().unwrap().to_owned();
+    assert!(token.starts_with("dbm_"));
+    // Only the hash is kept.
+    let stored = "SELECT count(*) FROM api_tokens WHERE encode(token_hash, 'escape') LIKE '%dbm_%'";
+    assert_eq!(count(&db, stored).await, 0);
+
+    let with = |method: &str, path: &str, token: &str| {
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("x-dbm-csrf", "1")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        let app = &app;
+        async move { send(app, request).await }
+    };
+    assert_eq!(
+        with("GET", "/api/backups", &token).await.status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        with("GET", "/api/backups", "dbm_wrong").await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    // Accounts, keys and tokens themselves are for signed-in people.
+    for (method, path) in [
+        ("GET", "/api/users"),
+        ("GET", "/api/api-tokens"),
+        ("POST", "/api/api-tokens"),
+        ("POST", "/api/backup-keys/export"),
+        ("POST", "/api/auth/password"),
+        ("GET", "/api/audit"),
+    ] {
+        let reply = with(method, path, &token).await;
+        assert!(
+            matches!(
+                reply.status,
+                StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED
+            ),
+            "{method} {path}: {}",
+            reply.status
+        );
+    }
+    // The role is the owner's, as it is now.
+    sqlx::query("UPDATE users SET role = 'viewer'")
+        .execute(&db)
+        .await
+        .unwrap();
+    let id = uuid::Uuid::new_v4();
+    let run = with("POST", &format!("/api/backups/{id}/run"), &token).await;
+    assert_eq!(run.status, StatusCode::FORBIDDEN);
+    sqlx::query("UPDATE users SET role = 'admin'")
+        .execute(&db)
+        .await
+        .unwrap();
+
+    // A request limit per token.
+    let mut limited = false;
+    for _ in 0..130 {
+        limited |= with("GET", "/api/jobs", &token).await.status == StatusCode::TOO_MANY_REQUESTS;
+    }
+    assert!(limited);
+
+    sqlx::query("UPDATE api_tokens SET expires_at = now()")
+        .execute(&db)
+        .await
+        .unwrap();
+    assert_eq!(
+        with("GET", "/api/backups", &token).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+
+    // A changed password takes the tokens with it.
+    let body = json!({ "current": PASSWORD, "new": "another-password-456" });
+    let changed = call(
+        &app,
+        "POST",
+        "/api/auth/password",
+        Some(&cookie),
+        Some(body),
+    )
+    .await;
+    assert_eq!(changed.status, StatusCode::NO_CONTENT, "{}", changed.body);
+    assert_eq!(count(&db, "SELECT count(*) FROM api_tokens").await, 0);
+    let cookie = changed.cookie.unwrap();
+
+    // A plan without the API refuses new tokens.
+    let lower = "DELETE FROM license";
+    sqlx::query(lower).execute(&db).await.unwrap();
+    let refused = call(
+        &app,
+        "POST",
+        "/api/api-tokens",
+        Some(&cookie),
+        Some(make(30)),
+    )
+    .await;
+    assert_eq!(refused.body["error"], "plan_api");
+}
+
+#[sqlx::test]
+async fn one_account_works_in_several_teams_without_mixing_them(db: PgPool) {
+    let app = licensed(db.clone(), router(db.clone()));
+    let owner = admin(&app).await;
+    let destination = json!({ "name": "home-only", "kind": "local", "path": "/backups" });
+    let _ = call(
+        &app,
+        "POST",
+        "/api/destinations",
+        Some(&owner),
+        Some(destination),
+    )
+    .await;
+    let bob = json!({ "name": "Bob", "email": "bob@example.com", "password": PASSWORD, "role": "operator" });
+    let made = call(&app, "POST", "/api/users", Some(&owner), Some(bob)).await;
+    assert_eq!(made.status, StatusCode::CREATED, "{}", made.body);
+    let bob_id = made.body["id"].as_str().unwrap().to_owned();
+    // The hosted service wants the address proven before an invitation can be taken.
+    sqlx::query("UPDATE users SET email_verified_at = now()")
+        .execute(&db)
+        .await
+        .unwrap();
+
+    let name = json!({ "name": "Client" });
+    let created = call(&app, "POST", "/api/me/teams", Some(&owner), Some(name)).await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let client = created.body["id"].clone();
+    let switch = json!({ "tenant_id": client });
+    let moved = call(
+        &app,
+        "POST",
+        "/api/me/teams/active",
+        Some(&owner),
+        Some(switch.clone()),
+    )
+    .await;
+    assert_eq!(moved.status, StatusCode::NO_CONTENT, "{}", moved.body);
+    let users = call(&app, "GET", "/api/users", Some(&owner), None).await;
+    assert_eq!(users.body.as_array().unwrap().len(), 1, "{}", users.body);
+    assert_eq!(users.body[0]["guest"], true);
+    let there = call(&app, "GET", "/api/destinations", Some(&owner), None).await;
+    assert!(
+        !there.body.to_string().contains("home-only"),
+        "{}",
+        there.body
+    );
+    // One's own settings work from a team that does not own the account.
+    let zone = json!({ "timezone": "Asia/Jakarta" });
+    let set = call(&app, "POST", "/api/auth/timezone", Some(&owner), Some(zone)).await;
+    assert_eq!(set.status, StatusCode::NO_CONTENT, "{}", set.body);
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM users WHERE timezone = 'Asia/Jakarta'"
+        )
+        .await,
+        1
+    );
+    let bell = call(&app, "GET", "/api/notifications/read", Some(&owner), None).await;
+    assert_eq!(bell.status, StatusCode::OK, "{}", bell.body);
+
+    // The same answer for an address with an account and one without.
+    for email in ["bob@example.com", "nobody@example.com"] {
+        let invite = json!({ "email": email, "role": "viewer" });
+        let sent = call(&app, "POST", "/api/invitations", Some(&owner), Some(invite)).await;
+        assert_eq!(sent.status, StatusCode::CREATED, "{}", sent.body);
+    }
+    let bob = login(&app, "bob@example.com", PASSWORD)
+        .await
+        .cookie
+        .unwrap();
+    // Not before saying yes.
+    let early = call(
+        &app,
+        "POST",
+        "/api/me/teams/active",
+        Some(&bob),
+        Some(switch.clone()),
+    )
+    .await;
+    assert_eq!(early.status, StatusCode::NOT_FOUND);
+    let mine = call(&app, "GET", "/api/me/teams", Some(&bob), None).await;
+    let invitation = mine.body["invitations"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let path = format!("/api/me/invitations/{invitation}");
+    let other = call(&app, "POST", &path, Some(&owner), None).await;
+    assert_eq!(other.status, StatusCode::NOT_FOUND);
+    let joined = call(&app, "POST", &path, Some(&bob), None).await;
+    assert_eq!(joined.status, StatusCode::NO_CONTENT, "{}", joined.body);
+    call(
+        &app,
+        "POST",
+        "/api/me/teams/active",
+        Some(&bob),
+        Some(switch),
+    )
+    .await;
+    // The role is the one of this team, not of the account's own.
+    let invite = json!({ "email": "x@example.com", "role": "admin" });
+    let refused = call(&app, "POST", "/api/invitations", Some(&bob), Some(invite)).await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN);
+    let me = call(&app, "GET", "/api/auth/state", Some(&bob), None).await;
+    assert_eq!(me.body["user"]["role"], "viewer", "{}", me.body);
+
+    // A guest's account is not this team's to edit.
+    let path = format!("/api/users/{bob_id}");
+    let takeover = json!({ "name": "Bob", "email": "owner-of-bob@example.com", "role": "viewer" });
+    let refused = call(&app, "PUT", &path, Some(&owner), Some(takeover)).await;
+    assert_eq!(refused.body["error"], "guest_account");
+    let gone = call(&app, "DELETE", &path, Some(&owner), None).await;
+    assert_eq!(gone.status, StatusCode::NO_CONTENT, "{}", gone.body);
+    let out = call(&app, "GET", "/api/destinations", Some(&bob), None).await;
+    assert_eq!(out.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        login(&app, "bob@example.com", PASSWORD).await.status,
+        StatusCode::OK
+    );
+
+    // The only administrator cannot walk away.
+    let path = format!("/api/me/teams/{}", client.as_str().unwrap());
+    let stuck = call(&app, "DELETE", &path, Some(&owner), None).await;
+    assert_eq!(stuck.body["error"], "sole_admin");
+
+    // Branding: a picture by its bytes, never SVG, and only where the plan has it.
+    let png = json!({ "name": "Acme", "logo": "data:image/png;base64,iVBORw0KGgo=" });
+    let saved = call(&app, "PUT", "/api/branding", Some(&owner), Some(png)).await;
+    // Hosted: a new workspace starts on Lite. Self-hosted: the licence covers every team.
+    let expected = StatusCode::NO_CONTENT;
+    assert_eq!(saved.status, expected, "{}", saved.body);
+    let home: uuid::Uuid =
+        sqlx::query_scalar("SELECT tenant_id FROM users WHERE email = 'admin@example.com'")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    let back = json!({ "tenant_id": home });
+    call(
+        &app,
+        "POST",
+        "/api/me/teams/active",
+        Some(&owner),
+        Some(back),
+    )
+    .await;
+    let svg = json!({ "name": "Acme", "logo": "data:image/png;base64,PHN2Zz4=" });
+    let refused = call(&app, "PUT", "/api/branding", Some(&owner), Some(svg)).await;
+    assert_eq!(refused.body["error"], "logo");
+    let png = json!({ "name": "Acme", "logo": "data:image/png;base64,iVBORw0KGgo=" });
+    let saved = call(&app, "PUT", "/api/branding", Some(&owner), Some(png)).await;
+    assert_eq!(saved.status, StatusCode::NO_CONTENT, "{}", saved.body);
+    let shown = call(&app, "GET", "/api/branding", Some(&owner), None).await;
+    assert_eq!(shown.body["logo"], "data:image/png;base64,iVBORw0KGgo=");
 }

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Installs the DB Manager agent as a Docker container on this Linux host.
+# Installs the KeepProven agent as a Docker container on this Linux host.
 # The Agents page shows the command with your values filled in:
 #   curl -fsSL https://<server>/install.sh | DBM_SERVER_URL=... DBM_ENROLL_TOKEN=... DBM_SERVER_FINGERPRINT=... sh
 # Optional: DBM_AGENT_NAME (container and volume prefix, default dbm-agent),

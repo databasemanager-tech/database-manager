@@ -4,7 +4,7 @@
 	let { title, description = '', actions }: { title: string; description?: string; actions?: Snippet } = $props();
 </script>
 
-<svelte:head><title>{title} · DB Manager</title></svelte:head>
+<svelte:head><title>{title} · KeepProven</title></svelte:head>
 
 <header class="mb-5 flex flex-wrap items-end justify-between gap-3">
 	<div>

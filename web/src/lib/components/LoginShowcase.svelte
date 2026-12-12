@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { asset } from '$app/paths';
+	import Logo from '#lib/components/Logo.svelte';
 	import { t } from '#lib/i18n/index.svelte.ts';
 	import { enter, loop } from '#lib/motion.ts';
 	import BrandIcon from './BrandIcon.svelte';
@@ -21,11 +21,10 @@
 	];
 	let selected = $state<(typeof features)[number]['key']>('schedule');
 
-	const logo = asset('favicon.svg');
 </script>
 
 <div class="flex w-full max-w-xl flex-col gap-7" {@attach enter}>
-	<p class="flex items-center gap-2 text-lg font-bold" data-enter><img src={logo} alt="" width="32" height="32" />DB Manager</p>
+	<p class="flex items-center gap-2 text-lg font-bold" data-enter><Logo size={40} /><span>Keep<span class="text-brand">Proven</span></span></p>
 
 	<div data-enter>
 		<SplitTitle level="h2" text={t('showcase.title')} class="text-3xl font-bold tracking-tight lg:text-4xl" />

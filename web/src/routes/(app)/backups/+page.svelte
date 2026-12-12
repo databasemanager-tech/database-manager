@@ -89,7 +89,7 @@
 			{#if b.restore_test}<span class="block text-xs {b.restore_test_ok === false ? 'font-medium text-bad' : 'text-dim'}">{b.restore_tested_at ? t(b.restore_test_ok ? 'backups.restoreTestOk' : 'backups.restoreTestFailed', { time: dateTime(b.restore_tested_at) }) : t('backups.restoreTestPending')}</span>{/if}
 			{#if b.restarts >= 3}<span class="block text-xs font-medium text-warn">{t('backups.restarts', { n: b.restarts })}</span>{/if}
 		{:else if i === 1}{b.server} / {b.database_name}
-		{:else if i === 2}{b.destination}
+		{:else if i === 2}{b.destination}{#if b.replica_ids.length}<span class="block text-xs text-dim">{t('backups.copyCount', { count: b.replica_ids.length })}</span>{/if}
 		{:else if i === 3}
 			{scheduleText(b)}
 			{#if b.next_run_at}<span class="block text-xs text-dim">{t('schedule.next')}: {dateTime(b.next_run_at)}</span>{/if}

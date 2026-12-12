@@ -393,6 +393,15 @@ async fn task(app: &AppState, agent: Uuid, job: &Claimed) -> Result<Task, Error>
             level: job.level.ok_or_else(missing)?,
             recipients: keys::recipients(app, job.tenant_id, job.key_id.ok_or_else(missing)?).await?,
             object_key: job.object_key.clone().ok_or_else(missing)?,
+            // The slot is named after the entry that follows by log.
+            wal: sqlx::query_scalar::<_, Uuid>(
+                "SELECT id FROM backup_configs WHERE tenant_id = $2 AND wal AND (id = $1 OR base_id = $1) LIMIT 1",
+            )
+            .bind(job.backup_config_id)
+            .bind(job.tenant_id)
+            .fetch_optional(&app.db)
+            .await?
+            .map(|id| format!("dbm_{}", id.simple())),
             since: match job.parent_id {
                 Some(parent) => Some(
                     sqlx::query_scalar::<_, Option<String>>(
@@ -466,6 +475,11 @@ async fn task(app: &AppState, agent: Uuid, job: &Claimed) -> Result<Task, Error>
                 scratch: job.scratch,
             }
         }
+        "drop_slot" => Task::DropSlot {
+            database: database().await?,
+            ssh: tunnel().await?,
+            slot: job.object_key.clone().ok_or_else(missing)?,
+        },
         "test_database" => Task::TestDatabase {
             database: database().await?,
             ssh: tunnel().await?,
@@ -486,6 +500,28 @@ async fn task(app: &AppState, agent: Uuid, job: &Claimed) -> Result<Task, Error>
             destination: destination().await?,
             object_key: job.object_key.clone().ok_or_else(missing)?,
         },
+        "copy_snapshot" => {
+            let (primary, sha256): (Uuid, String) = sqlx::query_as(
+                "SELECT destination_id, sha256 FROM snapshots WHERE id = $1 AND tenant_id = $2",
+            )
+            .bind(job.snapshot_id.ok_or_else(missing)?)
+            .bind(job.tenant_id)
+            .fetch_optional(&app.db)
+            .await?
+            .ok_or_else(missing)?;
+            Task::CopySnapshot {
+                source: sealed_from(
+                    &app.db,
+                    "SELECT secret FROM destinations WHERE id = $1 AND tenant_id = $2",
+                    job.tenant_id,
+                    Some(primary),
+                )
+                .await?,
+                destination: destination().await?,
+                object_key: job.object_key.clone().ok_or_else(missing)?,
+                sha256,
+            }
+        }
         "verify_snapshot" => {
             let (sha256, manifest, compression, from, to): (
                 String,
@@ -670,11 +706,15 @@ pub async fn finish(
         let locked_until = body.locked_until.as_deref().filter(|t| {
             OffsetDateTime::parse(t, &time::format_description::well_known::Rfc3339).is_ok()
         });
+        // A log increment is dated by what it can restore, on the database server's clock.
+        let covered = body.covered_until.as_deref().filter(|t| {
+            OffsetDateTime::parse(t, &time::format_description::well_known::Rfc3339).is_ok()
+        });
         // An increment joins its parent's chain; a full backup with a position starts one.
         sqlx::query(
             "INSERT INTO snapshots (id, job_id, backup_config_id, server_name, database_name, destination_id,
                                     object_key, size, sha256, compression, key_id, manifest, expires_at, engine,
-                                    parent_id, chain_id, position_from, position_to, tenant_id, locked_until)
+                                    parent_id, chain_id, position_from, position_to, tenant_id, locked_until, created_at)
              SELECT new.id, j.id, j.backup_config_id, j.target, j.database_name, j.destination_id, j.object_key,
                     j.bytes, $2, j.compression, j.key_id, $3,
                     CASE c.retention_unit
@@ -687,7 +727,7 @@ pub async fn finish(
                              THEN (SELECT p.chain_id FROM snapshots p WHERE p.id = j.parent_id)
                          WHEN $5::text IS NOT NULL THEN new.id
                     END,
-                    $4, $5, j.tenant_id, $6::timestamptz
+                    $4, $5, j.tenant_id, $6::timestamptz, LEAST($7::timestamptz, now())
              FROM (SELECT uuidv7() AS id) new, jobs j LEFT JOIN backup_configs c ON c.id = j.backup_config_id
              LEFT JOIN database_servers s ON s.id = j.server_id WHERE j.id = $1",
         )
@@ -697,6 +737,7 @@ pub async fn finish(
         .bind(position(&body.position_from))
         .bind(position(&body.position_to))
         .bind(locked_until)
+        .bind(covered)
         .execute(&mut *tx)
         .await?;
     }
@@ -727,24 +768,73 @@ pub async fn finish(
         .execute(&mut *tx)
         .await?;
     }
-    if !cancelled && kind == "verify_snapshot" {
+    // Stored even when a cancel came too late: the record is what lets it be deleted again.
+    if !failed && kind == "copy_snapshot" {
+        let locked_until = body.locked_until.as_deref().filter(|t| {
+            OffsetDateTime::parse(t, &time::format_description::well_known::Rfc3339).is_ok()
+        });
         sqlx::query(
-            "UPDATE snapshots SET verified_at = CASE WHEN $2 THEN verified_at ELSE now() END,
-                 verify_failed_at = CASE WHEN $2 THEN now() END WHERE id = $1",
+            "INSERT INTO snapshot_copies (snapshot_id, destination_id, tenant_id, locked_until)
+             SELECT s.id, j.destination_id, s.tenant_id, $2::timestamptz
+             FROM jobs j JOIN snapshots s ON s.id = j.snapshot_id
+             WHERE j.id = $1 AND j.destination_id IS NOT NULL
+             ON CONFLICT DO NOTHING",
         )
-        .bind(snapshot_id)
-        .bind(failed)
+        .bind(body.id)
+        .bind(locked_until)
         .execute(&mut *tx)
         .await?;
     }
-    if !failed && !cancelled && kind == "delete_snapshot" {
-        sqlx::query("DELETE FROM snapshots WHERE id = $1")
+    if !cancelled && kind == "verify_snapshot" {
+        // A check of a copy is recorded on the copy.
+        let copy = sqlx::query(
+            "UPDATE snapshot_copies SET verified_at = CASE WHEN $2 THEN verified_at ELSE now() END,
+                 verify_failed_at = CASE WHEN $2 THEN now() END
+             WHERE snapshot_id = $1 AND destination_id = (SELECT destination_id FROM jobs WHERE id = $3)",
+        )
+        .bind(snapshot_id)
+        .bind(failed)
+        .bind(body.id)
+        .execute(&mut *tx)
+        .await?;
+        if copy.rows_affected() == 0 {
+            sqlx::query(
+                "UPDATE snapshots SET verified_at = CASE WHEN $2 THEN verified_at ELSE now() END,
+                     verify_failed_at = CASE WHEN $2 THEN now() END WHERE id = $1",
+            )
             .bind(snapshot_id)
+            .bind(failed)
             .execute(&mut *tx)
             .await?;
+        }
+    }
+    // A backup with copies is removed one file at a time, the copies first.
+    let mut delete_next: Option<(Uuid, String)> = None;
+    if !failed && !cancelled && kind == "delete_snapshot" {
+        let by: Option<String> = sqlx::query_scalar(
+            "DELETE FROM snapshot_copies c USING jobs j WHERE j.id = $1 AND c.snapshot_id = j.snapshot_id
+                 AND c.destination_id = j.destination_id RETURNING j.created_by",
+        )
+        .bind(body.id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        match (by, snapshot_id) {
+            (Some(by), Some(snapshot)) => delete_next = Some((snapshot, by)),
+            _ => {
+                sqlx::query("DELETE FROM snapshots WHERE id = $1")
+                    .bind(snapshot_id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
     }
     let restart = base.filter(|_| !cancelled);
     tx.commit().await?;
+    if let Some((snapshot, by)) = delete_next
+        && let Err(error) = snapshots::queue_delete(&app, tenant, snapshot, &by).await
+    {
+        tracing::warn!("could not continue a deletion: {}", error.detail());
+    }
     if let Some(base) = restart
         && let Err(error) = snapshots::queue_backup(&app, tenant, base, "chain restart").await
     {

@@ -249,6 +249,10 @@ pub enum Task {
         /// An incremental backup: the position its parent ended at.
         #[serde(default)]
         since: Option<String>,
+        /// Point-in-time recovery: the replication slot that keeps the write-ahead log.
+        /// With `since` the increment is that log instead of changed blocks.
+        #[serde(default)]
+        wal: Option<String>,
     },
     Restore {
         database: Sealed,
@@ -290,9 +294,23 @@ pub enum Task {
     TestDestination {
         destination: Sealed,
     },
+    /// Point-in-time recovery was removed: the source server may let go of its log.
+    DropSlot {
+        database: Sealed,
+        #[serde(default)]
+        ssh: Option<Sealed>,
+        slot: String,
+    },
     DeleteSnapshot {
         destination: Sealed,
         object_key: String,
+    },
+    /// Store a second copy of a backup in another destination of the same agent.
+    CopySnapshot {
+        source: Sealed,
+        destination: Sealed,
+        object_key: String,
+        sha256: String,
     },
     /// Read a stored file back and check it against its record, without restoring it.
     VerifySnapshot {
@@ -375,6 +393,9 @@ pub struct Finish {
     /// RFC 3339 time until which the stored file cannot be deleted (S3 Object Lock).
     #[serde(default)]
     pub locked_until: Option<String>,
+    /// A write-ahead log increment: the moment it can be restored up to (RFC 3339).
+    #[serde(default)]
+    pub covered_until: Option<String>,
 }
 
 #[cfg(test)]

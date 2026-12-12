@@ -22,7 +22,7 @@ fn turnstile() -> Result<Option<Turnstile>, &'static str> {
             let hostnames = read("DBM_TURNSTILE_HOSTNAMES").unwrap_or_default();
             Turnstile::new(site, secret, &hostnames, VERIFY_URL.into())
                 .map(Some)
-                .ok_or("DBM_TURNSTILE_HOSTNAMES must list the hostnames you open DB Manager on")
+                .ok_or("DBM_TURNSTILE_HOSTNAMES must list the hostnames you open KeepProven on")
         }
         // Half a configuration would silently leave sign-in unprotected.
         _ => Err("set both DBM_TURNSTILE_SITE_KEY and DBM_TURNSTILE_SECRET_KEY, or neither"),
@@ -42,7 +42,7 @@ fn smtp() -> Result<Option<Smtp>, Box<dyn std::error::Error>> {
                 .build(),
             from: from
                 .parse()
-                .map_err(|_| "DBM_SMTP_FROM must look like: DB Manager <alerts@example.com>")?,
+                .map_err(|_| "DBM_SMTP_FROM must look like: KeepProven <alerts@example.com>")?,
         })),
         _ => Err("set both DBM_SMTP_URL and DBM_SMTP_FROM, or neither".into()),
     }

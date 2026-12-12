@@ -1,14 +1,15 @@
 <script lang="ts">
 	import { onMount, tick } from 'svelte';
-	import { request, type Recovery } from '#lib/api/http.ts';
+	import { request, type Branding, type Recovery } from '#lib/api/http.ts';
 	import FormField from '#lib/components/FormField.svelte';
 	import IconButton from '#lib/components/IconButton.svelte';
 	import Modal from '#lib/components/Modal.svelte';
 	import { toCsv } from '#lib/csv.ts';
-	import { canOperate } from '#lib/session.svelte.ts';
+	import { canOperate, isAdmin } from '#lib/session.svelte.ts';
 	import { toast } from '#lib/components/toast.svelte.ts';
 	import DataTable from '#lib/components/DataTable.svelte';
 	import PageHeader from '#lib/components/PageHeader.svelte';
+	import ReportBranding from '#lib/components/ReportBranding.svelte';
 	import Select from '#lib/components/Select.svelte';
 	import { errorText } from '#lib/errors.ts';
 	import { dateTime, span } from '#lib/format.ts';
@@ -29,6 +30,20 @@
 		}
 	}
 	$effect(() => void load(days));
+
+	// The company shown on exported reports, on plans that include it.
+	let brand = $state<Branding | null>(null);
+	let brandable = $state(false);
+	async function loadBrand() {
+		try {
+			brandable = (await request<{ limits: { workspaces: boolean } }>('GET', '/plan')).limits.workspaces;
+			brand = await request<Branding | null>('GET', '/branding');
+		} catch (e) {
+			error = errorText(e);
+		}
+	}
+	onMount(() => void loadBrand());
+	onMount(() => live(['tenant_branding'], loadBrand));
 	onMount(() => live(['snapshots', 'jobs', 'backup_configs'], () => load(days), { every: 60_000 }));
 
 	const worstRpo = $derived(Math.max(0, ...rows.map((r) => r.rpo_secs ?? 0)));
@@ -69,8 +84,8 @@
 			const head = [t('col.name'), t('col.source'), 'RPO (s)', t('reports.rpoTarget'), t('reports.countHead'), 'RTO last (s)', 'RTO avg (s)', 'RTO max (s)', t('reports.rtoTarget'), t('reports.restoresHead')];
 			const body = list.map((r) => [r.name, `${r.server} / ${r.database_name}`, r.rpo_secs ?? '', r.rpo_target_mins ?? '', r.backups, r.last_restore_secs ?? '', r.avg_restore_secs ?? '', r.max_restore_secs ?? '', r.rto_target_mins ?? '', r.restores]);
 			const link = document.createElement('a');
-			link.href = URL.createObjectURL(new Blob([toCsv([head, ...body])], { type: 'text/csv;charset=utf-8' }));
-			link.download = `dbm-recovery-${new Date().toISOString().slice(0, 10)}.csv`;
+			link.href = URL.createObjectURL(new Blob([toCsv([...(brand ? [[brand.name]] : []), head, ...body])], { type: 'text/csv;charset=utf-8' }));
+			link.download = `${brand ? 'recovery' : 'dbm-recovery'}-${new Date().toISOString().slice(0, 10)}.csv`;
 			link.click();
 			URL.revokeObjectURL(link.href);
 			error = '';
@@ -84,7 +99,11 @@
 			rows = await forFile();
 			error = '';
 			await tick();
+			// The title becomes the file name the print dialog suggests.
+			const title = document.title;
+			if (brand) document.title = `${brand.name} - ${t('nav.reports')}`;
 			window.print();
+			document.title = title;
 		} catch (e) {
 			error = errorText(e);
 		}
@@ -101,6 +120,12 @@
 </search>
 
 <div class="printable">
+{#if brand}
+	<div class="mb-3 hidden items-center gap-3 print:flex">
+		{#if brand.logo}<img src={brand.logo} alt="" class="h-12 max-w-48 object-contain" />{/if}
+		<p class="text-xl font-semibold">{brand.name}</p>
+	</div>
+{/if}
 <h1 class="mb-3 hidden text-lg font-semibold print:block">{t('nav.reports')} · {t('reports.days', { n: days })} · {dateTime(new Date().toISOString())}</h1>
 
 <dl class="mb-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
@@ -149,6 +174,8 @@
 	{/snippet}
 </DataTable>
 </div>
+
+{#if isAdmin() && brandable}<ReportBranding {brand} onchange={loadBrand} />{/if}
 
 {#snippet target(secs: number | null, mins: number | null)}
 	{#if mins !== null}

@@ -32,6 +32,7 @@ pub async fn run(app: AppState) {
 pub async fn round(app: &AppState) {
     report("expiring jobs", jobs::expire_stale(&app.sys).await);
     report("starting scheduled backups", due(app).await);
+    report("copying backups", copies(app).await);
     report("applying retention", retention(app).await);
     report("checking agents", agents(app).await);
     report("checking missed backups", missed(app).await);
@@ -78,13 +79,65 @@ async fn due(app: &AppState) -> Result<(), Error> {
     Ok(())
 }
 
+/// First agent version that knows how to copy a backup.
+pub const COPY_AGENT: &str = "ARRAY[0,5,0]";
+
+/// Queues the copies that new backups still miss, one job per backup at a time. A failed or
+/// cancelled copy is tried again after a day.
+async fn copies(app: &AppState) -> Result<(), Error> {
+    type Due = (Uuid, Uuid, Uuid, String, String, Uuid);
+    let due: Vec<Due> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT DISTINCT ON (s.id) s.id, s.tenant_id, d.agent_id, s.server_name, s.object_key, r.destination_id
+         FROM snapshots s
+         JOIN backup_configs c ON c.id = s.backup_config_id
+         JOIN backup_replicas r ON r.backup_config_id = coalesce(c.base_id, c.id)
+         JOIN destinations p ON p.id = s.destination_id
+         JOIN destinations d ON d.id = r.destination_id AND d.agent_id = p.agent_id
+         JOIN agents a ON a.id = d.agent_id
+         WHERE s.created_at >= r.created_at AND r.destination_id <> s.destination_id
+           AND CASE WHEN a.version ~ '^[0-9]+\\.[0-9]+\\.[0-9]+$'
+                    THEN string_to_array(a.version, '.')::int[] >= {COPY_AGENT}
+                    ELSE false END
+           AND s.tenant_id NOT IN (SELECT id FROM tenants WHERE suspended_at IS NOT NULL)
+           AND NOT EXISTS (SELECT 1 FROM snapshot_copies x
+                           WHERE x.snapshot_id = s.id AND x.destination_id = r.destination_id)
+           AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.snapshot_id = s.id
+                           AND (j.status IN ('pending', 'running')
+                                OR (j.kind = 'delete_snapshot' AND j.created_at > now() - interval '6 hours')
+                                OR (j.kind = 'copy_snapshot' AND j.destination_id = r.destination_id
+                                    AND j.created_at > now() - interval '1 day')))
+         ORDER BY s.id, r.destination_id
+         LIMIT 50"
+    )))
+    .fetch_all(&app.sys)
+    .await?;
+    for (id, tenant, agent, server, object_key, destination) in due {
+        // A team that moved to a plan without copies keeps the ones it has.
+        let limits = crate::tenant::run_as(tenant, crate::plan::limits(app, tenant)).await?;
+        if limits.replicas == 0 {
+            continue;
+        }
+        let job = jobs::NewJob {
+            destination_id: Some(destination),
+            snapshot_id: Some(id),
+            object_key: Some(object_key),
+            ..jobs::NewJob::new("copy_snapshot", agent, server, "schedule")
+        };
+        if let Err(error) = crate::tenant::run_as(tenant, jobs::enqueue(&app.db, job)).await {
+            tracing::warn!("backup copy not started: {}", error.detail());
+        }
+    }
+    Ok(())
+}
+
 /// Snapshots nothing is working on, and that were not just given up on.
 const IDLE: &str = "NOT EXISTS (SELECT 1 FROM jobs j WHERE j.snapshot_id = s.id
     AND (j.status IN ('pending', 'running')
          OR (j.kind = 'delete_snapshot' AND j.created_at > now() - interval '6 hours')))";
 
 /// No Object Lock still holds the snapshot, so the storage will let it go.
-const UNLOCKED: &str = "(s.locked_until IS NULL OR s.locked_until <= now())";
+const UNLOCKED: &str = "(s.locked_until IS NULL OR s.locked_until <= now())
+    AND NOT EXISTS (SELECT 1 FROM snapshot_copies l WHERE l.snapshot_id = s.id AND l.locked_until > now())";
 
 async fn retention(app: &AppState) -> Result<(), Error> {
     // Days and months. The newest backup of a database in a destination always stays. A chain
@@ -164,8 +217,16 @@ const VERIFY_DAYS: i32 = 7;
 /// flooding the agent or the storage. New backups are checked first, then the longest unchecked.
 async fn verify(app: &AppState) -> Result<(), Error> {
     let due: Vec<(Uuid, Uuid, Uuid, String, String, Uuid)> = sqlx::query_as(
-        "SELECT DISTINCT ON (s.tenant_id) s.id, s.tenant_id, d.agent_id, s.server_name, s.object_key, s.destination_id
-         FROM snapshots s JOIN destinations d ON d.id = s.destination_id
+        "WITH stored AS (
+             SELECT id, tenant_id, server_name, object_key, destination_id, verified_at, verify_failed_at, created_at
+             FROM snapshots
+             UNION ALL
+             SELECT s.id, s.tenant_id, s.server_name, s.object_key, c.destination_id, c.verified_at,
+                    c.verify_failed_at, c.created_at
+             FROM snapshot_copies c JOIN snapshots s ON s.id = c.snapshot_id
+         )
+         SELECT DISTINCT ON (s.tenant_id) s.id, s.tenant_id, d.agent_id, s.server_name, s.object_key, s.destination_id
+         FROM stored s JOIN destinations d ON d.id = s.destination_id
          WHERE ((s.verified_at IS NULL AND s.created_at < now() - interval '1 hour')
                 OR s.verified_at < now() - make_interval(days => $1))
            AND (s.verify_failed_at IS NULL OR s.verify_failed_at < now() - interval '1 day')

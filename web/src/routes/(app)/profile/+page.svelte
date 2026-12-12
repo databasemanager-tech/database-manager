@@ -1,5 +1,7 @@
 <script lang="ts">
+	import ApiTokens from '#lib/components/ApiTokens.svelte';
 	import SplitTitle from '#lib/components/SplitTitle.svelte';
+	import Workspaces from '#lib/components/Workspaces.svelte';
 	import { request } from '#lib/api/http.ts';
 	import Avatar from '#lib/components/Avatar.svelte';
 	import NewPassword from '#lib/components/NewPassword.svelte';
@@ -49,3 +51,7 @@
 	<p class="mb-3 text-sm text-bad empty:hidden" role="alert">{error}</p>
 	<button type="submit" class="btn btn-primary">{t('action.save')}</button>
 </form>
+
+<Workspaces />
+
+<ApiTokens />

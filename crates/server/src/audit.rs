@@ -79,7 +79,7 @@ pub async fn record_in(
 
 #[derive(Serialize, sqlx::FromRow)]
 pub struct Entry {
-    id: i64,
+    pub(crate) id: i64,
     #[serde(with = "time::serde::rfc3339")]
     created_at: OffsetDateTime,
     user_name: String,
@@ -102,7 +102,36 @@ pub struct Filter {
     action: Option<String>,
     q: Option<String>,
     /// Keyset cursor: id of the last row already shown.
-    before: Option<i64>,
+    pub(crate) before: Option<i64>,
+}
+
+/// Adds the filter's conditions, all but the cursor, to a query that already has a `WHERE`.
+pub(crate) fn narrow(sql: &mut QueryBuilder<Postgres>, filter: &Filter) {
+    if let Some(from) = filter.from {
+        sql.push(" AND created_at >= ").push_bind(from);
+    }
+    if let Some(to) = filter.to {
+        sql.push(" AND created_at < ").push_bind(to);
+    }
+    if let Some(user) = filter.user {
+        sql.push(" AND user_id = ").push_bind(user);
+    }
+    if let Some(action) = filter.action.as_ref().filter(|a| !a.is_empty()) {
+        sql.push(" AND action = ").push_bind(action.clone());
+    }
+    if let Some(q) = filter.q.as_ref().filter(|q| !q.is_empty()) {
+        // strpos avoids LIKE wildcard escaping.
+        let q = q.to_lowercase();
+        sql.push(" AND (strpos(lower(target), ")
+            .push_bind(q.clone())
+            .push(") > 0 OR strpos(lower(user_email), ")
+            .push_bind(q.clone())
+            .push(") > 0 OR strpos(lower(user_agent), ")
+            .push_bind(q.clone())
+            .push(") > 0 OR strpos(ip, ")
+            .push_bind(q)
+            .push(") > 0)");
+    }
 }
 
 #[derive(Serialize)]
@@ -149,31 +178,7 @@ async fn page(app: &AppState, me: &User, filter: Filter, size: i64) -> Result<Pa
     sql.push(" AND created_at > now() - make_interval(days => ")
         .push_bind(i32::try_from(window).unwrap_or(i32::MAX))
         .push(")");
-    if let Some(from) = filter.from {
-        sql.push(" AND created_at >= ").push_bind(from);
-    }
-    if let Some(to) = filter.to {
-        sql.push(" AND created_at < ").push_bind(to);
-    }
-    if let Some(user) = filter.user {
-        sql.push(" AND user_id = ").push_bind(user);
-    }
-    if let Some(action) = filter.action.filter(|a| !a.is_empty()) {
-        sql.push(" AND action = ").push_bind(action);
-    }
-    if let Some(q) = filter.q.filter(|q| !q.is_empty()) {
-        // strpos avoids LIKE wildcard escaping.
-        let q = q.to_lowercase();
-        sql.push(" AND (strpos(lower(target), ")
-            .push_bind(q.clone())
-            .push(") > 0 OR strpos(lower(user_email), ")
-            .push_bind(q.clone())
-            .push(") > 0 OR strpos(lower(user_agent), ")
-            .push_bind(q.clone())
-            .push(") > 0 OR strpos(ip, ")
-            .push_bind(q)
-            .push(") > 0)");
-    }
+    narrow(&mut sql, &filter);
     if let Some(before) = filter.before {
         sql.push(
             " AND (created_at, id) < (SELECT created_at, id FROM audit_logs WHERE tenant_id = ",

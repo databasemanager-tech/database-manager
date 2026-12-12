@@ -1,4 +1,4 @@
-# DB Manager
+# KeepProven
 
 Self-hosted database backup and restore with a web dashboard.
 Rust (server and agent), PostgreSQL and SvelteKit.
@@ -32,6 +32,11 @@ Done:
 - [x] Incremental backups for MySQL, MariaDB, MongoDB and PostgreSQL
 - [x] Key rotation and agent revocation
 - [x] Immutable backups with S3 Object Lock
+- [x] Copies of every backup in up to two more storages
+- [x] Kubernetes manifest for the agent
+- [x] PostgreSQL point-in-time recovery
+- [x] REST API tokens and the `dbm` command line
+- [x] Client workspaces and reports with your own name and logo
 
 Planned:
 
@@ -45,9 +50,9 @@ server checks offline. Agents, databases and destinations are unlimited in every
 - Community: PostgreSQL, MySQL, MariaDB and SQLite to S3 or SFTP, 3 users.
 - Commercial Starter: adds MongoDB, Redis, FTP, SMB, incremental backups for MySQL, MariaDB
   and MongoDB, SSH tunnels, download links and e-mail alerts, 25 users. Bought per year from
-  a DB Manager cloud account.
+  a KeepProven cloud account.
 - Enterprise: adds Elasticsearch, OpenSearch, incremental PostgreSQL, GFS retention, audit
-  log export, several tenants and unlimited users.
+  log export, copies to several storages, point-in-time recovery, API tokens and the CLI, report branding, several tenants and unlimited users.
 
 Paste the key in Settings, or run `dbm-server license install <file>` on the server. When a
 key ends there are 14 days of grace, then the installation goes back to Community; nothing
@@ -116,7 +121,7 @@ git tag v0.1.0 && git push origin v0.1.0
 On a Linux server with Docker, create a token on the Agents page and paste the `curl` command
 it shows. The agent runs as a container on the host's network, so it reaches databases the way
 that host does. The command asks for the agent image that matches the server's version, and uses `latest` when that version is not published. A database on another machine that only listens on `127.0.0.1` needs an SSH
-tunnel. Open DB Manager on its public https address first, or the command points at an address
+tunnel. Open KeepProven on its public https address first, or the command points at an address
 the server cannot reach.
 
 With Docker Compose instead:
@@ -124,6 +129,9 @@ With Docker Compose instead:
 ```bash
 DBM_ENROLL_TOKEN=<token> docker compose --profile agent up -d --build agent
 ```
+
+On Kubernetes, use [`deploy/k8s/agent.yaml`](deploy/k8s/agent.yaml); the steps are at the top
+of the file. Run one replica per agent.
 
 The agent connects to your database and storage, so use addresses it can reach
 (`host.docker.internal` for something running on the Docker host). On Linux that service has
@@ -222,14 +230,39 @@ For PostgreSQL 17, 18 or 19 the full backup `_all` is a physical copy of the who
 The server needs `summarize_wal=on`, and the user the `REPLICATION` attribute with a
 replication line in `pg_hba.conf`. Restoring writes a data directory into the agent's restore
 folder (`DBM_PGDATA_DIR`, or the Docker volume); give it to the `postgres` user and start a
-server of the same major version on it. Only one tablespace is supported. MySQL, MariaDB and
-MongoDB can also restore to a point in time.
+server of the same major version on it. Only one tablespace is supported.
+
+MySQL, MariaDB and MongoDB incremental backups restore to a point in time. PostgreSQL does too
+when the increment is taken from the write-ahead log: set `max_slot_wal_keep_size` on the
+database server, run it every few minutes, and PostgreSQL replays the log when the restored
+folder is first started.
 
 The MySQL and MariaDB incremental files hold the binary log of the whole server. Schema changes made across
 databases while using the backed up one are replayed too.
 
 When an incremental backup is replaced by a full one three times in a row, an alert is sent
 once and the Backups page shows a warning on that entry.
+
+## Workspaces
+
+One account can work in several teams. Create a client workspace under Profile, or invite an
+existing account from Users; nobody joins without accepting. Each workspace keeps its own
+agents, data, users and plan.
+
+## API and CLI
+
+Create a token under Profile. It acts as you, with your role, and can only list and run
+backups, restore, and follow jobs. The `dbm` command ships in the agent image:
+
+```bash
+docker run --rm --network host --entrypoint dbm \
+  -e DBM_SERVER_URL -e DBM_SERVER_FINGERPRINT -e DBM_API_TOKEN \
+  ghcr.io/databasemanager-tech/database-manager-agent:latest run nightly --wait
+```
+
+`dbm` alone lists the commands; add `--json` for scripts. Without payload encryption the same
+routes can be called directly with `Authorization: Bearer <token>` and, on changes, the header
+`x-dbm-csrf: 1`.
 
 ## Backups
 

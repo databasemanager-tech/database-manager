@@ -8,6 +8,7 @@ use axum::{
 use dbm_shared::{
     e2ee,
     jobs::{COMPRESSIONS, ENGINES, can_follow, valid_target},
+    plan::Limits,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -17,6 +18,7 @@ use crate::{
     auth::{Auth, Ip},
     jobs::{NewJob, enqueue},
     plan, schedule,
+    scheduler::COPY_AGENT,
 };
 use time::OffsetDateTime;
 
@@ -545,6 +547,7 @@ pub async fn update_destination(
         if storage.bucket.trim() != bucket || storage.prefix.trim() != prefix {
             let used: bool = sqlx::query_scalar(
                 "SELECT EXISTS (SELECT 1 FROM snapshots WHERE destination_id = $1)
+                     OR EXISTS (SELECT 1 FROM snapshot_copies WHERE destination_id = $1)
                      OR EXISTS (SELECT 1 FROM jobs WHERE destination_id = $1 AND status IN ('pending', 'running'))",
             )
             .bind(id)
@@ -655,6 +658,7 @@ pub struct Backup {
     keep_monthly: Option<i32>,
     /// Set on incremental entries: the full entry they follow, and its name.
     base_id: Option<Uuid>,
+    wal: bool,
     base: Option<String>,
     /// How many of its latest runs in a row were replaced by full backups.
     restarts: i32,
@@ -662,6 +666,7 @@ pub struct Backup {
     #[serde(with = "time::serde::rfc3339::option")]
     restore_tested_at: Option<OffsetDateTime>,
     restore_test_ok: Option<bool>,
+    replica_ids: Vec<Uuid>,
 }
 
 pub async fn list_backups(
@@ -672,9 +677,11 @@ pub async fn list_backups(
         "SELECT b.id, b.name, b.server_id, s.name AS server, b.database_name, b.destination_id,
                 d.name AS destination, b.compression, b.level, b.schedule, b.timezone, b.next_run_at,
                 b.retention_unit, b.retention_value, b.keep_daily, b.keep_weekly, b.keep_monthly,
-                b.base_id, (SELECT f.name FROM backup_configs f WHERE f.id = b.base_id) AS base,
+                b.base_id, b.wal, (SELECT f.name FROM backup_configs f WHERE f.id = b.base_id) AS base,
                 CASE WHEN b.base_id IS NULL THEN 0 ELSE restart_streak(b.id) END AS restarts,
-                b.restore_test, b.restore_tested_at, b.restore_test_ok
+                b.restore_test, b.restore_tested_at, b.restore_test_ok,
+                ARRAY(SELECT r.destination_id FROM backup_replicas r
+                      WHERE r.backup_config_id = coalesce(b.base_id, b.id) ORDER BY r.destination_id) AS replica_ids
          FROM backup_configs b
          JOIN database_servers s ON s.id = b.server_id
          JOIN destinations d ON d.id = b.destination_id
@@ -764,6 +771,9 @@ pub struct NewBackup {
     level: i32,
     #[serde(default)]
     restore_test: bool,
+    /// Destinations that get a copy of every backup.
+    #[serde(default)]
+    replica_ids: Vec<Uuid>,
     #[serde(flatten)]
     plan: Plan,
 }
@@ -776,6 +786,9 @@ pub struct NewIncrement {
     schedule: Option<String>,
     #[serde(default)]
     timezone: String,
+    /// Follow by the write-ahead log, for point-in-time recovery. Fixed once created.
+    #[serde(default)]
+    wal: bool,
 }
 
 #[derive(Deserialize)]
@@ -830,19 +843,41 @@ async fn save_increment(
     if let Some(pattern) = &body.schedule {
         plan::check_schedule(&limits, pattern, &planned.timezone)?;
     }
+    if id.is_none() {
+        if body.wal {
+            if engine != "postgresql" {
+                return Err(Error::Invalid("base"));
+            }
+            plan::allow(limits.pitr, "plan_pitr")?;
+        }
+        // Changed blocks and log cannot share one chain.
+        let mixed: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM backup_configs WHERE base_id = $1 AND tenant_id = $2
+                            AND (wal OR $3))",
+        )
+        .bind(body.base_id)
+        .bind(tenant)
+        .bind(body.wal)
+        .fetch_one(&app.db)
+        .await?;
+        if mixed {
+            return Err(Error::Invalid("wal_follower"));
+        }
+    }
     let mut tx = app.db.begin().await?;
     let sql = match id {
         None => {
             "INSERT INTO backup_configs (name, base_id, schedule, timezone, next_run_at, server_id,
-                 database_name, destination_id, compression, level, tenant_id)
+                 database_name, destination_id, compression, level, tenant_id, wal)
              SELECT $1, f.id, $3, $4, $5, f.server_id, f.database_name, f.destination_id, f.compression, f.level,
-                    f.tenant_id
+                    f.tenant_id, $8
              FROM backup_configs f WHERE f.id = $2 AND $6::uuid IS NULL AND f.tenant_id = $7 RETURNING id"
         }
         // The kind of an entry never changes.
         Some(_) => {
             "UPDATE backup_configs SET name = $1, base_id = $2, schedule = $3, timezone = $4, next_run_at = $5
-             WHERE id = $6 AND base_id IS NOT NULL AND tenant_id = $7 RETURNING id"
+             WHERE id = $6 AND base_id IS NOT NULL AND tenant_id = $7 AND $8::boolean IS NOT NULL
+             RETURNING id"
         }
     };
     let saved: Uuid = sqlx::query_scalar(sql)
@@ -853,6 +888,7 @@ async fn save_increment(
         .bind(planned.next_run_at)
         .bind(id)
         .bind(tenant)
+        .bind(body.wal)
         .fetch_optional(&mut *tx)
         .await?
         .ok_or(Error::NotFound)?;
@@ -910,9 +946,117 @@ async fn check_backup(
     .fetch_optional(&app.db)
     .await?;
     match same {
-        Some(true) => Ok((name, planned)),
-        Some(false) => Err(Error::Invalid("different_agent")),
-        None => Err(Error::NotFound),
+        Some(true) => {}
+        Some(false) => return Err(Error::Invalid("different_agent")),
+        None => return Err(Error::NotFound),
+    }
+    check_replicas(app, tenant, body, &limits).await?;
+    Ok((name, planned))
+}
+
+/// Copies go to other destinations of the agent that makes the backup.
+async fn check_replicas(
+    app: &AppState,
+    tenant: Uuid,
+    body: &NewBackup,
+    limits: &Limits,
+) -> Result<(), Error> {
+    let chosen = &body.replica_ids;
+    if chosen.is_empty() {
+        return Ok(());
+    }
+    plan::allow(chosen.len() as i64 <= limits.replicas, "plan_replicas")?;
+    let distinct: std::collections::HashSet<_> = chosen.iter().collect();
+    if distinct.len() != chosen.len() || chosen.contains(&body.destination_id) {
+        return Err(Error::Invalid("replicas"));
+    }
+    let (found, agent_ready): (i64, Option<bool>) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT count(*), bool_and(CASE WHEN a.version ~ '^[0-9]+\\.[0-9]+\\.[0-9]+$'
+                 THEN string_to_array(a.version, '.')::int[] >= {COPY_AGENT} ELSE false END)
+         FROM destinations d JOIN database_servers s ON s.agent_id = d.agent_id
+         JOIN agents a ON a.id = s.agent_id
+         WHERE s.id = $1 AND d.id = ANY($2) AND s.tenant_id = $3 AND d.tenant_id = $3"
+    )))
+    .bind(body.server_id)
+    .bind(chosen)
+    .bind(tenant)
+    .fetch_one(&app.db)
+    .await?;
+    if found != chosen.len() as i64 {
+        return Err(Error::Invalid("replicas"));
+    }
+    // An older agent would fail every copy.
+    if agent_ready != Some(true) {
+        return Err(Error::Conflict("agent_copy_unsupported"));
+    }
+    Ok(())
+}
+
+/// Replaces an entry's copy destinations; kept ones keep the time they were chosen.
+async fn save_replicas(
+    tx: &mut sqlx::PgConnection,
+    tenant: Uuid,
+    entry: Uuid,
+    chosen: &[Uuid],
+) -> Result<(), Error> {
+    sqlx::query(
+        "DELETE FROM backup_replicas WHERE backup_config_id = $1 AND tenant_id = $2
+             AND NOT destination_id = ANY($3)",
+    )
+    .bind(entry)
+    .bind(tenant)
+    .bind(chosen)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO backup_replicas (backup_config_id, destination_id, tenant_id)
+         SELECT $1, x, $2 FROM unnest($3::uuid[]) x ON CONFLICT DO NOTHING",
+    )
+    .bind(entry)
+    .bind(tenant)
+    .bind(chosen)
+    .execute(&mut *tx)
+    .await?;
+    Ok(())
+}
+
+/// A replication slot on a database server: (entry, server id, server name, agent).
+type Slot = (Uuid, Uuid, String, Uuid);
+
+/// The slots that removing the entry `id` (or moving it to another server) leaves behind.
+async fn slots(
+    app: &AppState,
+    tenant: Uuid,
+    id: Uuid,
+    keeping: Option<Uuid>,
+) -> Result<Vec<Slot>, Error> {
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT c.id, s.id, s.name, s.agent_id FROM backup_configs c
+         JOIN database_servers s ON s.id = c.server_id JOIN agents a ON a.id = s.agent_id
+         WHERE (c.id = $1 OR c.base_id = $1) AND c.wal AND c.tenant_id = $2
+           AND c.server_id IS DISTINCT FROM $3
+           AND CASE WHEN a.version ~ '^[0-9]+\\.[0-9]+\\.[0-9]+$'
+                    THEN string_to_array(a.version, '.')::int[] >= {COPY_AGENT}
+                    ELSE false END"
+    )))
+    .bind(id)
+    .bind(tenant)
+    .bind(keeping)
+    .fetch_all(&app.db)
+    .await?)
+}
+
+/// Best effort: the server's `max_slot_wal_keep_size` bounds a slot that stays.
+async fn drop_slots(app: &AppState, slots: Vec<Slot>, by: &str) {
+    for (entry, server_id, server, agent) in slots {
+        let job = NewJob {
+            server_id: Some(server_id),
+            object_key: Some(format!("dbm_{}", entry.simple())),
+            ..NewJob::new("drop_slot", agent, server, by)
+        };
+        if let Err(error) = enqueue(&app.db, job).await {
+            tracing::warn!("replication slot not removed: {}", error.detail());
+        }
     }
 }
 
@@ -933,11 +1077,13 @@ pub async fn create_backup(
         BackupBody::Full(body) => body,
     };
     let (name, planned) = check_backup(&app, me.tenant_id, &body).await?;
-    sqlx::query(
+    let mut tx = app.db.begin().await?;
+    let saved: Uuid = sqlx::query_scalar(
         "INSERT INTO backup_configs (name, server_id, database_name, destination_id, compression, level,
              schedule, timezone, next_run_at, retention_unit, retention_value, keep_daily, keep_weekly,
              keep_monthly, tenant_id, restore_test)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)",
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+         RETURNING id",
     )
     .bind(&name)
     .bind(body.server_id)
@@ -955,8 +1101,10 @@ pub async fn create_backup(
     .bind(planned.keep[2])
     .bind(me.tenant_id)
     .bind(body.restore_test)
-    .execute(&app.db)
+    .fetch_one(&mut *tx)
     .await?;
+    save_replicas(&mut tx, me.tenant_id, saved, &body.replica_ids).await?;
+    tx.commit().await?;
     let target = format!("backup {name}");
     audit::record(&app.db, Some(&me), "create", &target, &ip, true).await?;
     Ok(StatusCode::CREATED)
@@ -1009,6 +1157,8 @@ pub async fn update_backup(
             return Err(Error::Invalid("retention_chain"));
         }
     }
+    // Another database server: the old one may let go of the log it keeps.
+    let moved = slots(&app, me.tenant_id, id, Some(body.server_id)).await?;
     let found = sqlx::query(
         "UPDATE backup_configs SET
              retention_since = CASE WHEN (server_id, database_name, destination_id, retention_unit,
@@ -1044,6 +1194,10 @@ pub async fn update_backup(
     if found.rows_affected() == 0 {
         return Err(Error::NotFound);
     }
+    drop_slots(&app, moved, &me.name).await;
+    let mut tx = app.db.begin().await?;
+    save_replicas(&mut tx, me.tenant_id, id, &body.replica_ids).await?;
+    tx.commit().await?;
     sqlx::query(sqlx::AssertSqlSafe(format!("{INHERIT} AND f.id = $1")))
         .bind(id)
         .execute(&app.db)
@@ -1060,6 +1214,7 @@ pub async fn delete_backup(
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, Error> {
     me.require_operator()?;
+    let kept = slots(&app, me.tenant_id, id, None).await?;
     let name: String = sqlx::query_scalar(
         "DELETE FROM backup_configs WHERE id = $1 AND tenant_id = $2 RETURNING name",
     )
@@ -1068,6 +1223,7 @@ pub async fn delete_backup(
     .fetch_optional(&app.db)
     .await?
     .ok_or(Error::NotFound)?;
+    drop_slots(&app, kept, &me.name).await;
     audit::record(
         &app.db,
         Some(&me),

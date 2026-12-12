@@ -34,8 +34,14 @@
 		destination_id: initial?.destination_id ?? '',
 		compression: initial?.compression ?? 'zstd',
 		level: initial?.level ?? 3,
-		restore_test: initial?.restore_test ?? false
+		restore_test: initial?.restore_test ?? false,
+		replica_ids: [...(initial?.replica_ids ?? [])]
 	});
+	/** How many copies the plan allows. */
+	let copyLimit = $state(0);
+	let pitr = $state(false);
+	/** How an incremental entry of PostgreSQL follows: changed blocks, or the write-ahead log. */
+	let method = $state(initial?.wal ? 'wal' : 'blocks');
 	let schedule = $state(initial ? fromCron(initial.schedule) : newSchedule('daily'));
 	let timezone = $state(initial?.schedule ? initial.timezone : zone());
 	let retention = $state(initial ? retentionOf(initial) : newRetention());
@@ -54,6 +60,12 @@
 	);
 	const base = $derived(bases.find((b) => b.id === baseId));
 	const baseEngine = $derived(base && engineOf(base));
+	const wal = $derived(baseEngine === 'postgresql' && method === 'wal');
+
+	// The log is only useful when it is fetched often.
+	function chooseMethod(value: string) {
+		if (!initial) schedule = value === 'wal' ? fromCron('*/5 * * * *') : newSchedule('daily');
+	}
 
 	$effect(() => {
 		if (kind === 'incremental' && bases.length && !base) baseId = bases[0].id;
@@ -61,6 +73,8 @@
 
 	const usable = $derived(destinations.filter((d) => d.agent_id === server?.agent_id));
 	const target = $derived(targetField(server?.engine));
+	const copyTargets = $derived(usable.filter((d) => d.id !== form.destination_id));
+	const copies = $derived(form.replica_ids.filter((id) => copyTargets.some((d) => d.id === id)));
 	// A scratch database can be made and dropped for these, and not for a whole instance.
 	const canTest = $derived(['postgresql', 'mysql', 'mariadb'].includes(server?.engine ?? '') && form.database_name !== '_all');
 	const maxLevel = $derived(form.compression === 'zstd' ? 19 : 9);
@@ -68,6 +82,7 @@
 	async function load() {
 		try {
 			[servers, destinations, backups] = await Promise.all([request<DbServer[]>('GET', '/database-servers'), request<Destination[]>('GET', '/destinations'), request<Backup[]>('GET', '/backups')]);
+			({ replicas: copyLimit, pitr } = (await request<{ limits: { replicas: number; pitr: boolean } }>('GET', '/plan')).limits);
 			if (!servers.some((s) => s.id === form.server_id)) form.server_id = servers[0]?.id ?? '';
 			loadError = '';
 		} catch (e) {
@@ -95,8 +110,8 @@
 			const plan = toPlan(schedule, timezone, retention);
 			const body =
 				kind === 'incremental'
-					? { name: form.name, base_id: baseId, schedule: plan.schedule, timezone: plan.timezone }
-					: { ...form, restore_test: canTest && form.restore_test, level: Math.min(form.level, maxLevel), ...plan };
+					? { name: form.name, base_id: baseId, wal, schedule: plan.schedule, timezone: plan.timezone }
+					: { ...form, restore_test: canTest && form.restore_test, replica_ids: copies, level: Math.min(form.level, maxLevel), ...plan };
 			if (initial) await request('PUT', `/backups/${initial.id}`, body);
 			else await request('POST', '/backups', body);
 			toast(t(initial ? 'toast.updated' : 'toast.created', { name: form.name }));
@@ -120,7 +135,11 @@
 		{#if bases.length}
 			<FormField label={t('backups.base')} help={t('backups.baseHelp')}>{#snippet children(a)}<Select {...a} required bind:value={baseId} options={bases.map((b) => ({ value: b.id, label: b.name, brand: engineOf(b), description: `${b.server} / ${b.database_name}` }))} />{/snippet}</FormField>
 			<p class="mb-3 text-sm text-dim">{t('backups.inherits')}</p>
-			{#if baseEngine === 'mysql' || baseEngine === 'mariadb' || baseEngine === 'mongodb' || baseEngine === 'postgresql'}<p class="mb-3 rounded-lg bg-muted p-3 text-sm">{t(`requirement.${baseEngine}`)}</p>{/if}
+			{#if !initial && baseEngine === 'postgresql' && pitr}
+				<FormField label={t('backups.follow')} help={t(wal ? 'backups.follow.walHelp' : 'backups.follow.blocksHelp')}>{#snippet children(a)}<Select {...a} bind:value={method} onchange={(e) => chooseMethod(e.currentTarget.value)} options={[{ value: 'blocks', label: t('backups.follow.blocks') }, { value: 'wal', label: t('backups.follow.wal') }]} />{/snippet}</FormField>
+			{/if}
+			{#if wal}<p class="mb-3 rounded-lg bg-muted p-3 text-sm">{t('requirement.wal')}</p>
+			{:else if baseEngine === 'mysql' || baseEngine === 'mariadb' || baseEngine === 'mongodb' || baseEngine === 'postgresql'}<p class="mb-3 rounded-lg bg-muted p-3 text-sm">{t(`requirement.${baseEngine}`)}</p>{/if}
 		{:else}
 			<p class="mb-3 text-sm text-warn" role="alert">{t('backups.noBase')}</p>
 		{/if}
@@ -132,6 +151,15 @@
 	</div>
 	<FormField label={t('col.destination')} help={t('help.destinationAgent')}>{#snippet children(a)}<Select {...a} required bind:value={form.destination_id} options={usable.map((d) => ({ value: d.id, label: d.name, brand: kinds[d.kind].brand, description: d.kind === 's3' ? `s3://${d.bucket}/${d.prefix}` : `${d.endpoint}/${d.bucket ? `${d.bucket}/` : ''}${d.prefix}` }))} />{/snippet}</FormField>
 	{#if server && !usable.length}<p class="mb-3 text-sm text-warn" role="alert">{t('backups.noDestination', { agent: server.agent })} <a class="underline" href={resolve('destinations')}>{t('nav.destinations')}</a></p>{/if}
+	{#if copyTargets.length}
+		<fieldset class="mb-3">
+			<legend class="text-sm font-medium">{t('backups.copies')}</legend>
+			<p class="mb-1 text-xs text-dim">{copyLimit || form.replica_ids.length ? t('backups.copiesHelp', { count: copyLimit }) : t('backups.copiesPlan')}</p>
+			{#each copyTargets as d (d.id)}
+				<label class="flex min-h-8 items-center gap-2 text-sm"><input type="checkbox" value={d.id} bind:group={form.replica_ids} disabled={!form.replica_ids.includes(d.id) && copies.length >= copyLimit} />{d.name}</label>
+			{/each}
+		</fieldset>
+	{/if}
 	<div class="grid gap-x-3 sm:grid-cols-2">
 		<FormField label={t('wizard.compression')} help={t('help.compression')}>{#snippet children(a)}<Select {...a} bind:value={form.compression} options={(['zstd', 'gzip', 'lz4', 'xz', 'bzip2', 'none'] as const).map((c) => ({ value: c, label: c, description: t(`compression.${c}`) }))} />{/snippet}</FormField>
 		{#if form.compression !== 'none' && form.compression !== 'lz4'}

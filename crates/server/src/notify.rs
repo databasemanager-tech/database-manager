@@ -259,7 +259,7 @@ async fn send(app: &AppState, secret: &Secret, message: &str) -> Result<(), Stri
     let client = builder
         .build()
         .map_err(|_| "cannot create the HTTP client".to_owned())?;
-    let text = format!("DB Manager\n{message}");
+    let text = format!("KeepProven\n{message}");
     let request = match secret {
         Secret::Telegram { bot_token, chat_id } => client
             .post(format!(
@@ -274,7 +274,7 @@ async fn send(app: &AppState, secret: &Secret, message: &str) -> Result<(), Stri
         Secret::Webhook { webhook_url } => client
             .post(webhook_url)
             .json(&serde_json::json!({ "text": text, "content": text })),
-        Secret::Email { to } => return mail(app, to, "DB Manager", message).await,
+        Secret::Email { to } => return mail(app, to, "KeepProven", message).await,
     };
     match request.send().await {
         Ok(reply) if reply.status().is_success() => Ok(()),

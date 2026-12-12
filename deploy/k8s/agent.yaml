@@ -1,0 +1,61 @@
+# KeepProven agent on Kubernetes. Create the token on the Agents page, then:
+#
+#   kubectl create namespace keepproven
+#   kubectl -n keepproven create secret generic dbm-agent --from-literal=DBM_ENROLL_TOKEN=<token>
+#   kubectl -n keepproven apply -f agent.yaml
+#
+# Set DBM_SERVER_URL below first. The token is used once; the identity then lives in the volume.
+# Keep one replica: each agent has its own identity and key. For a second agent, apply a copy
+# of this file under another name with its own token.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: dbm-agent
+  labels: { app: dbm-agent }
+spec:
+  serviceName: dbm-agent
+  replicas: 1
+  selector:
+    matchLabels: { app: dbm-agent }
+  template:
+    metadata:
+      labels: { app: dbm-agent }
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: agent
+          # Use the tag that matches your server's version.
+          image: ghcr.io/databasemanager-tech/database-manager-agent:latest
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: { drop: ["ALL"] }
+          env:
+            - name: DBM_SERVER_URL
+              value: https://backup.example.com
+          # DBM_ENROLL_TOKEN, and if you use them DBM_SERVER_FINGERPRINT and DBM_RELINK_TOKEN.
+          envFrom:
+            - secretRef: { name: dbm-agent, optional: true }
+          resources:
+            requests: { cpu: 100m, memory: 256Mi }
+          volumeMounts:
+            - { name: data, mountPath: /data }
+            - { name: tmp, mountPath: /tmp }
+            # - { name: sqlite, mountPath: /sqlite }   # and set DBM_SQLITE_ROOT=/sqlite
+            # - { name: pgdata, mountPath: /pgdata }   # and set DBM_PGDATA_ROOT=/pgdata
+      volumes:
+        # A restore downloads the whole backup file here first: make it larger than your
+        # biggest backup (for PostgreSQL incrementals, than the whole chain).
+        - name: tmp
+          emptyDir: { sizeLimit: 20Gi }
+  # The agent's identity, private key and increment manifests. Losing it means a new agent.
+  volumeClaimTemplates:
+    - metadata: { name: data }
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources: { requests: { storage: 1Gi } }

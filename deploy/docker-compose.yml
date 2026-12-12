@@ -1,4 +1,4 @@
-# Runs DB Manager from the published images. Put a .env next to this file (see README).
+# Runs KeepProven from the published images. Put a .env next to this file (see README).
 name: dbm
 
 services:

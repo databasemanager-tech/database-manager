@@ -24,7 +24,7 @@ const SESSION_DAYS: i64 = 7;
 const MAX_FAILURES: u32 = 5;
 /// Failed sign-ins one address may make across all accounts. Looser than the per-account
 /// limit, as a whole office can share an address.
-const MAX_FAILURES_PER_IP: u32 = 50;
+pub(crate) const MAX_FAILURES_PER_IP: u32 = 50;
 const LOCK_WINDOW: Duration = Duration::from_secs(300);
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -103,7 +103,7 @@ impl LoginGuard {
         self.attempt_up_to(key, MAX_FAILURES)
     }
 
-    fn attempt_up_to(&self, key: &str, max: u32) -> bool {
+    pub(crate) fn attempt_up_to(&self, key: &str, max: u32) -> bool {
         let mut map = self.failures.lock().unwrap();
         map.retain(|_, (_, since)| since.elapsed() < LOCK_WINDOW);
         let (count, _) = map.entry(key.to_owned()).or_insert((0, Instant::now()));
@@ -304,7 +304,14 @@ impl FromRequestParts<AppState> for Auth {
     type Rejection = Error;
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Error> {
-        let user = session_user(state, &parts.headers).await?;
+        // A script or the CLI sends a token and no cookie.
+        let cookie = CookieJar::from_headers(&parts.headers)
+            .get(COOKIE)
+            .is_some();
+        let user = match crate::tokens::bearer(parts) {
+            Some(token) if !cookie => crate::tokens::user(state, parts, token).await?,
+            _ => session_user(state, &parts.headers).await?,
+        };
         crate::tenant::enter(user.tenant_id);
         Ok(Auth(user))
     }
@@ -319,14 +326,27 @@ pub async fn session_user(state: &AppState, headers: &HeaderMap) -> Result<User,
         .value()
         .to_owned();
     sqlx::query_as::<_, User>(
-        "SELECT u.id, u.name, u.email, u.role, u.tenant_id FROM sessions s JOIN users u ON u.id = s.user_id
-         JOIN tenants t ON t.id = u.tenant_id
-         WHERE s.token_hash = $1 AND s.expires_at > now() AND t.suspended_at IS NULL",
+        // A session in another team carries the role of that membership. Without the
+        // membership it is refused, not silently moved.
+        "SELECT u.id, u.name, u.email, coalesce(m.role, u.role) AS role,
+                coalesce(m.tenant_id, u.tenant_id) AS tenant_id
+         FROM sessions s JOIN users u ON u.id = s.user_id
+         JOIN tenants home ON home.id = u.tenant_id
+         LEFT JOIN memberships m ON m.user_id = u.id AND m.tenant_id = s.tenant_id
+         JOIN tenants t ON t.id = coalesce(m.tenant_id, u.tenant_id)
+         WHERE s.token_hash = $1 AND s.expires_at > now()
+           AND (s.tenant_id IS NULL OR m.tenant_id IS NOT NULL)
+           AND home.suspended_at IS NULL AND t.suspended_at IS NULL",
     )
     .bind(token_hash(&token))
     .fetch_optional(&state.sys)
     .await?
     .ok_or(Error::Unauthorized)
+}
+
+/// The stored form of the session this browser holds.
+pub fn session_hash(jar: &CookieJar) -> Option<Vec<u8>> {
+    jar.get(COOKIE).map(|cookie| token_hash(cookie.value()))
 }
 
 fn session_cookie(state: &AppState, value: String, max_age: time::Duration) -> Cookie<'static> {
@@ -379,6 +399,11 @@ pub struct AuthState {
     lang: Option<String>,
     /// Where the terms and privacy policy are: the landing site, when there is one.
     legal_url: Option<String>,
+    /// The central sign-in page and the app it leads to; both absent without `DBM_SSO_URL`.
+    sso_url: Option<String>,
+    app_url: Option<String>,
+    /// Google and GitHub, when they are set up.
+    providers: Vec<&'static str>,
 }
 
 pub async fn state(
@@ -405,6 +430,7 @@ pub async fn state(
         }
         None => (String::new(), None),
     };
+    let (sso_url, app_url, providers) = (None, None, Vec::new());
     let turnstile_site_key = app.config.turnstile.as_ref().map(|t| t.site_key.clone());
     Ok(Json(AuthState {
         setup_required,
@@ -416,6 +442,9 @@ pub async fn state(
         timezone,
         lang,
         legal_url: legal_url(&app),
+        sso_url,
+        app_url,
+        providers,
     }))
 }
 
@@ -608,7 +637,7 @@ pub async fn set_timezone(
     sqlx::query("UPDATE users SET timezone = $2 WHERE id = $1")
         .bind(user.id)
         .bind(&body.timezone)
-        .execute(&app.db)
+        .execute(&app.sys)
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -627,7 +656,7 @@ pub async fn set_lang(
     sqlx::query("UPDATE users SET lang = $2 WHERE id = $1")
         .bind(user.id)
         .bind(crate::lang::pick(Some(&body.lang)))
-        .execute(&app.db)
+        .execute(&app.sys)
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -659,6 +688,10 @@ pub async fn change_password(
         .execute(&app.sys)
         .await?;
     sqlx::query("DELETE FROM sessions WHERE user_id = $1")
+        .bind(user.id)
+        .execute(&app.sys)
+        .await?;
+    sqlx::query("DELETE FROM api_tokens WHERE user_id = $1")
         .bind(user.id)
         .execute(&app.sys)
         .await?;

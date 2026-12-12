@@ -1,5 +1,7 @@
 //! Wire types shared by the server and the agent.
 
+#[cfg(feature = "client")]
+pub mod client;
 pub mod e2ee;
 pub mod jobs;
 pub mod license;

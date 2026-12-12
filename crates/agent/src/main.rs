@@ -1,4 +1,3 @@
-mod api;
 mod basebackup;
 mod binlog;
 mod engines;
@@ -15,6 +14,7 @@ mod search;
 mod ssh;
 mod state;
 mod storage;
+mod wal;
 
 use std::{
     env,
@@ -23,14 +23,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use api::Api;
+use dbm_shared::client::{self, Api, server_url};
 use dbm_shared::{
     ENROLL_PATH, EnrollRequest, EnrollResponse, HEARTBEAT_PATH, HEARTBEAT_SECS, HeartbeatRequest,
     e2ee::{self, Keypair},
     jobs::{CLAIM_PATH, Claim, FINISH_PATH, Finish, Job, REPORT_PATH, Report, ReportReply},
 };
 use progress::Progress;
-use reqwest::Url;
 use state::State;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -38,17 +37,6 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 const POLL: Duration = Duration::from_secs(3);
 
 pub type Result<T> = std::result::Result<T, Box<dyn Error>>;
-
-/// Plain HTTP would expose the credential, so it is allowed only on loopback unless opted into.
-fn server_url(raw: &str, allow_insecure: bool) -> Result<Url> {
-    let url = Url::parse(raw)?;
-    let loopback = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
-    match url.scheme() {
-        "https" => Ok(url),
-        "http" if loopback || allow_insecure => Ok(url),
-        _ => Err("DBM_SERVER_URL must use https (set DBM_ALLOW_INSECURE=true for a trusted private network)".into()),
-    }
-}
 
 /// The server key to encrypt to, taken from the server the first time and pinned after.
 /// `expected` is the fingerprint from the install command, when the operator passed it.
@@ -257,7 +245,7 @@ async fn call(
     state: &State,
     path: &str,
     body: &impl serde::Serialize,
-) -> std::result::Result<api::Reply, Failure> {
+) -> std::result::Result<client::Reply, Failure> {
     let pinned = state.server_key.as_deref().map(e2ee::decode).transpose()?;
     let reply = api
         .post(path, pinned.as_deref(), Some(&state.secret), body)
@@ -331,6 +319,7 @@ async fn execute(api: &Api, state: &State, job: Job) {
         position_to: output.position_to,
         chain_broken,
         locked_until: output.locked_until,
+        covered_until: output.covered_until,
     };
     // Losing this message would leave the job to expire, so try a few times.
     for attempt in 1..=5 {

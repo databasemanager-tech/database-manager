@@ -61,6 +61,8 @@ RUN mysql --version && mysqldump --version && mysqlbinlog --version && mariadb-b
     && for v in 17 18 19; do /usr/lib/postgresql/$v/bin/pg_combinebackup --version; done
 RUN useradd --system --uid 10001 --create-home dbm
 COPY --from=build /app/target/release/dbm-agent /usr/local/bin/
+# The CLI, for scripts that run beside the agent: --entrypoint dbm
+COPY --from=build /app/target/release/dbm /usr/local/bin/
 RUN mkdir /data /sqlite /pgdata && chown dbm /data /sqlite /pgdata
 USER dbm
 ENV DBM_STATE_FILE=/data/agent-state

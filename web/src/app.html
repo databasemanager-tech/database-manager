@@ -4,14 +4,17 @@
 		<meta charset="utf-8" />
 		<meta name="viewport" content="width=device-width, initial-scale=1" />
 		<meta name="color-scheme" content="light dark" />
-		<meta name="description" content="Backup dan restore database self-hosted." />
+		<meta name="description" content="KeepProven: scheduled, encrypted database backup and restore." />
 		<!-- In the page itself, so the browser does not ask for /favicon.ico first. -->
-		<link rel="icon" href="%sveltekit.assets%/favicon.svg" />
+		<link rel="icon" href="%sveltekit.assets%/favicon.ico" sizes="32x32" />
+		<link rel="icon" type="image/svg+xml" href="%sveltekit.assets%/favicon.svg" />
+		<link rel="apple-touch-icon" href="%sveltekit.assets%/apple-touch-icon.png" />
 		<script src="%sveltekit.assets%/theme.js"></script>
-		<title>DB Manager</title>
+		<title>KeepProven</title>
 		%sveltekit.head%
 	</head>
 	<body data-sveltekit-preload-data="hover">
+		<noscript><p>KeepProven: scheduled, encrypted database backup and restore. Backups go to your own storage. Turn on JavaScript to use this app.</p></noscript>
 		<div style="display: contents">%sveltekit.body%</div>
 	</body>
 </html>

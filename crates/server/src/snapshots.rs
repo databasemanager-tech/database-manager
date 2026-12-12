@@ -16,6 +16,7 @@ use crate::{
     jobs::{NewJob, enqueue},
     keys, plan,
     resources::Queued,
+    scheduler::COPY_AGENT,
 };
 
 const PAGE: i64 = 100;
@@ -93,10 +94,11 @@ pub async fn queue_backup(
             None => (base, None),
         },
     };
-    let (name, server_id, server, agent, database, destination_id, compression, level, engine): (
-        String, Uuid, String, Uuid, String, Uuid, String, i32, String,
+    let (name, server_id, server, agent, database, destination_id, compression, level, engine, wal): (
+        String, Uuid, String, Uuid, String, Uuid, String, i32, String, bool,
     ) = sqlx::query_as(
-        "SELECT b.name, s.id, s.name, s.agent_id, b.database_name, b.destination_id, b.compression, b.level, s.engine
+        "SELECT b.name, s.id, s.name, s.agent_id, b.database_name, b.destination_id, b.compression, b.level, s.engine,
+                EXISTS (SELECT 1 FROM backup_configs w WHERE w.wal AND (w.id = b.id OR w.base_id = b.id))
          FROM backup_configs b JOIN database_servers s ON s.id = b.server_id WHERE b.id = $1",
     )
     .bind(id)
@@ -118,6 +120,21 @@ pub async fn queue_backup(
     if too_old {
         return Err(Error::Conflict("agent_lock_unsupported"));
     }
+    // An older agent would take a backup without keeping the log, unnoticed.
+    if wal {
+        let new_enough: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT CASE WHEN version ~ '^[0-9]+\\.[0-9]+\\.[0-9]+$'
+                         THEN string_to_array(version, '.')::int[] >= {COPY_AGENT}
+                         ELSE false END
+             FROM agents WHERE id = $1"
+        )))
+        .bind(agent)
+        .fetch_one(&app.db)
+        .await?;
+        if !new_enough {
+            return Err(Error::Conflict("agent_wal_unsupported"));
+        }
+    }
 
     let now = OffsetDateTime::now_utc();
     let stamp = format!(
@@ -134,6 +151,7 @@ pub async fn queue_backup(
         "{}/{database}/{stamp}-{unique}{}{}.age",
         slug(&server),
         match (parent, engine.as_str()) {
+            (Some(_), "postgresql") if wal => ".wal",
             // A whole PostgreSQL cluster and its increments are tar streams.
             (_, "postgresql") if database == WHOLE => ".tar",
             (None, _) => dump_extension(&engine),
@@ -195,12 +213,21 @@ pub struct Snapshot {
     /// S3 Object Lock: the stored file cannot be deleted before this time.
     #[serde(with = "time::serde::rfc3339::option")]
     locked_until: Option<OffsetDateTime>,
+    /// Other destinations holding a copy, and whether each copy's last check failed.
+    copy_ids: Vec<Uuid>,
+    copy_names: Vec<String>,
+    copy_failed: Vec<bool>,
 }
 
 const SELECT: &str = "SELECT s.id, s.server_name, s.database_name, d.name AS destination, d.agent_id, s.object_key,
     s.size, s.sha256, s.compression, s.engine, d.kind AS storage, s.created_at, s.expires_at, s.parent_id,
     (SELECT f.created_at FROM snapshots f WHERE f.id = s.chain_id AND s.parent_id IS NOT NULL) AS chain_started_at,
-    s.verified_at, s.verify_failed_at, s.locked_until
+    s.verified_at, s.verify_failed_at, s.locked_until,
+    ARRAY(SELECT c.destination_id FROM snapshot_copies c WHERE c.snapshot_id = s.id ORDER BY c.destination_id) AS copy_ids,
+    ARRAY(SELECT x.name FROM snapshot_copies c JOIN destinations x ON x.id = c.destination_id
+          WHERE c.snapshot_id = s.id ORDER BY c.destination_id) AS copy_names,
+    ARRAY(SELECT c.verify_failed_at IS NOT NULL FROM snapshot_copies c
+          WHERE c.snapshot_id = s.id ORDER BY c.destination_id) AS copy_failed
     FROM snapshots s JOIN destinations d ON d.id = s.destination_id";
 
 #[derive(Deserialize)]
@@ -278,6 +305,8 @@ pub struct Restore {
     /// For an increment: replay only up to this moment.
     #[serde(default, with = "time::serde::rfc3339::option")]
     until: Option<OffsetDateTime>,
+    /// Read from this copy instead of the primary destination.
+    destination_id: Option<Uuid>,
 }
 
 pub async fn restore(
@@ -326,9 +355,13 @@ pub async fn restore(
     if engine == "mongodb" && (source == WHOLE) != (body.database_name == WHOLE) {
         return Err(Error::Invalid("instance"));
     }
-    // A PostgreSQL cluster is written to a folder as it was at the snapshot: there is no
-    // log to stop in the middle of.
-    if engine == "postgresql" && body.until.is_some() {
+    // A PostgreSQL cluster is written to a folder; only one followed by its write-ahead log
+    // can stop between two backups.
+    let log = object_key
+        .rsplit('/')
+        .next()
+        .is_some_and(|f| f.contains(".wal."));
+    if engine == "postgresql" && body.until.is_some() && !log {
         return Err(Error::Invalid("until"));
     }
     if let Some(until) = body.until {
@@ -352,6 +385,30 @@ pub async fn restore(
             return Err(Error::Invalid("until"));
         }
     }
+    let destination_id = match body.destination_id {
+        Some(chosen) if chosen != destination_id => {
+            // The whole chain has to be there.
+            let complete: Option<bool> = sqlx::query_scalar(
+                "WITH RECURSIVE chain AS (
+                     SELECT id, parent_id FROM snapshots WHERE id = $1 AND tenant_id = $3
+                     UNION ALL
+                     SELECT s.id, s.parent_id FROM snapshots s JOIN chain c ON s.id = c.parent_id
+                 )
+                 SELECT bool_and(EXISTS (SELECT 1 FROM snapshot_copies c
+                     WHERE c.snapshot_id = chain.id AND c.destination_id = $2)) FROM chain",
+            )
+            .bind(id)
+            .bind(chosen)
+            .bind(me.tenant_id)
+            .fetch_one(&app.db)
+            .await?;
+            if complete != Some(true) {
+                return Err(Error::Invalid("copy"));
+            }
+            chosen
+        }
+        _ => destination_id,
+    };
     let job = NewJob {
         server_id: Some(body.server_id),
         destination_id: Some(destination_id),
@@ -383,6 +440,8 @@ pub async fn queue_delete(
         sqlx::query_as(
             "SELECT s.server_name, s.destination_id, d.agent_id, s.object_key,
                     coalesce(s.locked_until > now(), false)
+                        OR EXISTS (SELECT 1 FROM snapshot_copies c
+                                   WHERE c.snapshot_id = s.id AND c.locked_until > now())
              FROM snapshots s JOIN destinations d ON d.id = s.destination_id
              WHERE s.id = $1 AND s.tenant_id = $2",
         )
@@ -406,8 +465,26 @@ pub async fn queue_delete(
     if followed {
         return Err(Error::Conflict("has_increments"));
     }
+    // A copy still being written would be left behind.
+    let copying: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM jobs WHERE snapshot_id = $1 AND kind = 'copy_snapshot'
+             AND status IN ('pending', 'running'))",
+    )
+    .bind(id)
+    .fetch_one(&app.db)
+    .await?;
+    if copying {
+        return Err(Error::Conflict("copy_running"));
+    }
+    // Copies go first; the record stays until the primary file is gone too.
+    let copy: Option<Uuid> = sqlx::query_scalar(
+        "SELECT destination_id FROM snapshot_copies WHERE snapshot_id = $1 ORDER BY destination_id LIMIT 1",
+    )
+    .bind(id)
+    .fetch_optional(&app.db)
+    .await?;
     let job = NewJob {
-        destination_id: Some(destination_id),
+        destination_id: Some(copy.unwrap_or(destination_id)),
         snapshot_id: Some(id),
         object_key: Some(object_key.clone()),
         ..NewJob::new("delete_snapshot", agent, server, by)

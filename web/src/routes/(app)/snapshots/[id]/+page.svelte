@@ -24,6 +24,8 @@
 	let error = $state('');
 	let target = $state('');
 	let database = $state('');
+	/** Which destination the restore reads: the main one, or a copy. */
+	let source = $state('main');
 	let restoreConfirm = $state<ConfirmDialog>();
 	let deleteConfirm = $state<ConfirmDialog>();
 	let job: JobDialog;
@@ -52,6 +54,8 @@
 
 	// A whole PostgreSQL cluster is written to a folder on the agent, not into a server.
 	const cluster = $derived(snapshot?.engine === 'postgresql' && snapshot.database_name === '_all');
+	// A write-ahead log increment can stop at any moment; changed blocks cannot.
+	const log = $derived(!!snapshot?.object_key.split('/').pop()?.includes('.wal.'));
 
 	// Restores run on the agent that can open the destination's credentials.
 	const targets = $derived(servers.filter((s) => s.agent_id === snapshot?.agent_id && s.engine === snapshot?.engine));
@@ -119,6 +123,10 @@
 			<dt class="text-dim">{t('col.type')}</dt><dd>{t(snapshot.parent_id ? 'type.incremental' : 'type.full')}</dd>
 			<dt class="text-dim">{t('col.size')}</dt><dd>{bytes(snapshot.size)}</dd>
 			<dt class="text-dim">{t('col.destination')}</dt><dd>{snapshot.destination}</dd>
+			{#if snapshot.copy_ids.length}
+				<dt class="text-dim">{t('snapshots.copies')}</dt>
+				<dd>{#each snapshot.copy_names as name, i (snapshot.copy_ids[i])}<span class="block">{name}{#if snapshot.copy_failed[i]} <span class="text-bad">({t('snapshots.copyFailed')})</span>{/if}</span>{/each}</dd>
+			{/if}
 			<dt class="text-dim">{t('snapshots.file')}</dt><dd><code class="text-xs break-all">{snapshot.object_key}</code></dd>
 			<dt class="text-dim">{t('wizard.compression')}</dt><dd>{snapshot.compression} · age</dd>
 			<dt class="text-dim">SHA-256</dt><dd><code class="text-xs break-all">{snapshot.sha256}</code></dd>
@@ -144,8 +152,11 @@
 			<SplitTitle text={t('restore.title')} class="mb-1 font-semibold" />
 			<form onsubmit={(e) => { e.preventDefault(); restoreConfirm?.open(); }}>
 				<FormField label={t('restore.server')}>{#snippet children(a)}<Select {...a} required bind:value={target} placeholder={t('restore.choose')} options={targets.map((s) => ({ value: s.id, label: s.name, brand: s.engine, description: addressOf(s) }))} />{/snippet}</FormField>
-				<FormField label={t(cluster ? 'restore.folder' : snapshot.engine === 'redis' || snapshot.engine === 'elasticsearch' || snapshot.engine === 'opensearch' ? targetField(snapshot.engine).label : 'restore.database')} help={t(cluster ? 'restore.pgPhysical' : snapshot.engine === 'redis' ? 'restore.redisHint' : snapshot.engine === 'mongodb' && snapshot.database_name === '_all' ? 'restore.instanceHint' : snapshot.database_name === '_all' ? 'restore.allHint' : snapshot.parent_id ? 'restore.chainHint' : 'restore.createHint')}>{#snippet children(a)}<input {...a} class="input min-h-11" maxlength="63" pattern={namePattern(snapshot?.engine)} readonly={snapshot?.engine === 'redis' || snapshot?.database_name === '_all'} required onfocus={(e) => e.currentTarget.select()} bind:value={database} />{/snippet}</FormField>
-				{#if snapshot.parent_id && snapshot.chain_started_at && snapshot.engine !== 'postgresql'}
+				<FormField label={t(cluster ? 'restore.folder' : snapshot.engine === 'redis' || snapshot.engine === 'elasticsearch' || snapshot.engine === 'opensearch' ? targetField(snapshot.engine).label : 'restore.database')} help={t(log ? 'restore.pgLog' : cluster ? 'restore.pgPhysical' : snapshot.engine === 'redis' ? 'restore.redisHint' : snapshot.engine === 'mongodb' && snapshot.database_name === '_all' ? 'restore.instanceHint' : snapshot.database_name === '_all' ? 'restore.allHint' : snapshot.parent_id ? 'restore.chainHint' : 'restore.createHint')}>{#snippet children(a)}<input {...a} class="input min-h-11" maxlength="63" pattern={namePattern(snapshot?.engine)} readonly={snapshot?.engine === 'redis' || snapshot?.database_name === '_all'} required onfocus={(e) => e.currentTarget.select()} bind:value={database} />{/snippet}</FormField>
+				{#if snapshot.copy_ids.length}
+					<FormField label={t('restore.from')}>{#snippet children(a)}<Select {...a} bind:value={source} options={[{ value: 'main', label: snapshot!.destination }, ...snapshot!.copy_ids.map((id, i) => ({ value: id, label: snapshot!.copy_names[i] }))]} />{/snippet}</FormField>
+				{/if}
+				{#if snapshot.parent_id && snapshot.chain_started_at && (snapshot.engine !== 'postgresql' || log)}
 					<FormField label={t('restore.until')} help={t('restore.untilHint')}>{#snippet children(a)}<input {...a} class="input min-h-11" type="datetime-local" step="1" min={localInput(snapshot!.chain_started_at!, 1)} max={localInput(snapshot!.created_at)} bind:value={until} />{/snippet}</FormField>
 				{/if}
 				<button type="submit" class="btn btn-primary">{t('restore.start')}</button>
@@ -154,7 +165,7 @@
 	{/if}
 
 	<ConfirmDialog bind:this={restoreConfirm} title={t('restore.title')} message={t(cluster ? 'restore.folderWarning' : snapshot?.engine === 'redis' ? 'restore.redisWarning' : snapshot?.engine === 'mongodb' && database === '_all' ? 'restore.instanceWarning' : database === '_all' ? 'restore.allWarning' : snapshot?.parent_id ? (until ? 'restore.chainUntilWarning' : 'restore.chainWarning') : 'restore.warning', { database, server: targetName, until: until ? exactTime(wallToInstant(until, zone()).toISOString()) : '' })} confirmLabel={t('restore.start')} expect={database}
-		onconfirm={() => queue('POST', `/snapshots/${snapshot!.id}/restore`, { server_id: target, database_name: database, until: until ? wallToInstant(until, zone()).toISOString() : undefined })} />
+		onconfirm={() => queue('POST', `/snapshots/${snapshot!.id}/restore`, { server_id: target, database_name: database, destination_id: source === 'main' ? undefined : source, until: until ? wallToInstant(until, zone()).toISOString() : undefined })} />
 	<ConfirmDialog bind:this={deleteConfirm} title={t('action.delete')} message={t('snapshots.confirmDelete')} confirmLabel={t('action.delete')} onconfirm={() => queue('DELETE', `/snapshots/${snapshot!.id}`)} />
 {/if}
 

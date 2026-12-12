@@ -1,6 +1,7 @@
 mod agents;
 mod audit;
 mod auth;
+mod branding;
 mod crypto;
 mod dashboard;
 mod e2ee;
@@ -22,8 +23,10 @@ mod schedule;
 mod scheduler;
 mod snapshots;
 mod ssh;
+mod teams;
 mod tenant;
 mod tenants;
+mod tokens;
 mod turnstile;
 mod users;
 mod web;
@@ -98,6 +101,7 @@ pub struct AppState {
     sys: PgPool,
     config: Arc<Config>,
     guard: Arc<auth::LoginGuard>,
+    token_rate: Arc<tokens::Rate>,
     transport: Arc<e2ee::Transport>,
     master: Arc<MasterKey>,
     events: events::Sender,
@@ -114,6 +118,7 @@ impl AppState {
             sys: db,
             config: Arc::new(config),
             guard: Arc::default(),
+            token_rate: Arc::default(),
             transport: Arc::new(transport),
             master: Arc::new(master),
             events: events::channel(),
@@ -240,7 +245,25 @@ pub fn app(state: AppState) -> Router {
         .route("/jobs/{id}", get(jobs::get))
         .route("/jobs/{id}/cancel", post(jobs::cancel))
         .route("/backup-keys/export", post(keys::export))
-        .route("/events", get(events::stream));
+        .route("/events", get(events::stream))
+        .route("/api-tokens", get(tokens::list).post(tokens::create))
+        .route("/api-tokens/{id}", axum::routing::delete(tokens::remove))
+        .route("/me/teams", get(teams::mine).post(teams::create))
+        .route("/me/teams/current", axum::routing::put(teams::rename))
+        .route("/me/teams/active", axum::routing::post(teams::switch))
+        .route("/me/teams/{id}", axum::routing::delete(teams::leave))
+        .route(
+            "/me/invitations/{id}",
+            axum::routing::post(teams::accept).delete(teams::decline),
+        )
+        .route("/invitations", get(teams::invitations).post(teams::invite))
+        .route("/invitations/{id}", axum::routing::delete(teams::withdraw))
+        .route(
+            "/branding",
+            get(branding::get)
+                .put(branding::put)
+                .delete(branding::remove),
+        );
     let browser = browser
         .layer(middleware::from_fn(tenant::layer))
         .layer(middleware::from_fn_with_state(state.clone(), e2ee::layer))

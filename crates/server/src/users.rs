@@ -3,19 +3,47 @@ use axum::{
     extract::{Path, State},
     http::StatusCode,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
     AppState, Error, audit,
     auth::{Auth, Ip, Role, User, check_password_rules, hash_password, normalize_account},
-    plan,
+    plan, teams,
 };
 
-pub async fn list(State(app): State<AppState>, Auth(me): Auth) -> Result<Json<Vec<User>>, Error> {
+/// Under the lock, so two admins removing each other cannot leave a team with none.
+async fn lock_as_admin(tx: &mut sqlx::PgConnection, me: &User) -> Result<(), Error> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('dbm-users'))")
+        .execute(&mut *tx)
+        .await?;
+    let still: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM users WHERE id = $1 AND tenant_id = $2 AND role = 'admin')
+             OR EXISTS (SELECT 1 FROM memberships WHERE user_id = $1 AND tenant_id = $2 AND role = 'admin')",
+    )
+    .bind(me.id)
+    .bind(me.tenant_id)
+    .fetch_one(tx)
+    .await?;
+    if still { Ok(()) } else { Err(Error::Forbidden) }
+}
+
+#[derive(Serialize, sqlx::FromRow)]
+pub struct Person {
+    id: Uuid,
+    name: String,
+    email: String,
+    role: String,
+    /// Invited from another team: only the role here can be changed.
+    guest: bool,
+}
+
+pub async fn list(State(app): State<AppState>, Auth(me): Auth) -> Result<Json<Vec<Person>>, Error> {
     me.require_admin()?;
     let users = sqlx::query_as(
-        "SELECT id, name, email, role, tenant_id FROM users WHERE tenant_id = $1 ORDER BY name LIMIT 500",
+        "SELECT u.id, u.name, u.email, coalesce(m.role, u.role) AS role, m.user_id IS NOT NULL AS guest
+         FROM users u LEFT JOIN memberships m ON m.user_id = u.id AND m.tenant_id = $1
+         WHERE u.tenant_id = $1 OR m.tenant_id IS NOT NULL ORDER BY u.name LIMIT 500",
     )
     .bind(me.tenant_id)
     .fetch_all(&app.db)
@@ -89,17 +117,30 @@ pub async fn update(
         return Err(Error::Invalid("cannot_change_own_role"));
     }
     let mut tx = app.db.begin().await?;
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('dbm-users'))")
-        .execute(&mut *tx)
-        .await?;
-    // Re-check under the lock: two admins demoting each other must not leave none.
-    let still_admin: bool =
-        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM users WHERE id = $1 AND role = 'admin')")
-            .bind(me.id)
-            .fetch_one(&mut *tx)
+    lock_as_admin(&mut tx, &me).await?;
+    let guest: Option<(String, String)> = sqlx::query_as(
+        "SELECT u.name, u.email FROM memberships m JOIN users u ON u.id = m.user_id
+         WHERE m.user_id = $1 AND m.tenant_id = $2",
+    )
+    .bind(id)
+    .bind(me.tenant_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some((old_name, old_email)) = guest {
+        // The account belongs to another team.
+        if old_name != name || old_email != email {
+            return Err(Error::Invalid("guest_account"));
+        }
+        sqlx::query("UPDATE memberships SET role = $3 WHERE user_id = $1 AND tenant_id = $2")
+            .bind(id)
+            .bind(me.tenant_id)
+            .bind(body.role.as_str())
+            .execute(&mut *tx)
             .await?;
-    if !still_admin {
-        return Err(Error::Forbidden);
+        let target = format!("user {email}, role {}", body.role.as_str());
+        audit::record(&mut *tx, Some(&me), "update", &target, &ip, true).await?;
+        tx.commit().await?;
+        return Ok(StatusCode::NO_CONTENT);
     }
     let found = sqlx::query(
         "UPDATE users SET name = $2, email = $3, role = $4 WHERE id = $1 AND tenant_id = $5",
@@ -135,17 +176,30 @@ pub async fn remove(
         return Err(Error::Invalid("cannot_delete_self"));
     }
     let mut tx = app.db.begin().await?;
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('dbm-users'))")
-        .execute(&mut *tx)
-        .await?;
-    // Re-check under the lock: two admins deleting each other must not leave none.
-    let still_admin: bool =
-        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM users WHERE id = $1 AND role = 'admin')")
-            .bind(me.id)
-            .fetch_one(&mut *tx)
+    lock_as_admin(&mut tx, &me).await?;
+    let guest: Option<String> = sqlx::query_scalar(
+        "DELETE FROM memberships m USING users u
+         WHERE m.user_id = $1 AND m.tenant_id = $2 AND u.id = m.user_id RETURNING u.email",
+    )
+    .bind(id)
+    .bind(me.tenant_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some(email) = guest {
+        // Their account stays; what it could do here ends.
+        sqlx::query("DELETE FROM api_tokens WHERE user_id = $1 AND tenant_id = $2")
+            .bind(id)
+            .bind(me.tenant_id)
+            .execute(&mut *tx)
             .await?;
-    if !still_admin {
-        return Err(Error::Forbidden);
+        let target = format!("user {email}");
+        audit::record(&mut *tx, Some(&me), "delete", &target, &ip, true).await?;
+        tx.commit().await?;
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    // Deleting an account takes it out of every team.
+    if teams::sole_admin_elsewhere(&app, id, me.tenant_id).await? {
+        return Err(Error::Conflict("sole_admin"));
     }
     let email: String =
         sqlx::query_scalar("DELETE FROM users WHERE id = $1 AND tenant_id = $2 RETURNING email")
