@@ -251,14 +251,21 @@ agents, data, users and plan.
 
 ## API and CLI
 
-Create a token under Profile. It acts as you, with your role, and can only list and run
-backups, restore, and follow jobs. The `dbm` command ships in the agent image:
+Create a token under Profile. It acts as you, with your role, and can list and run
+backups, restore, and follow jobs; changing backup entries is a separate choice. The `dbm` command ships in the agent image:
 
 ```bash
 docker run --rm --network host --entrypoint dbm \
   -e DBM_SERVER_URL -e DBM_SERVER_FINGERPRINT -e DBM_API_TOKEN \
   ghcr.io/databasemanager-tech/database-manager-agent:latest run nightly --wait
 ```
+
+### AI assistants (MCP)
+
+`dbm mcp` lets an AI assistant create, run and restore backups with the same
+token. Creating a token in the app shows the configuration to paste. Tick "May create and edit
+backup entries" if it should set schedules. It never gets database or storage passwords and
+cannot delete anything.
 
 `dbm` alone lists the commands; add `--json` for scripts. Without payload encryption the same
 routes can be called directly with `Authorization: Bearer <token>` and, on changes, the header

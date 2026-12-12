@@ -7,18 +7,18 @@
 	import NotificationBell from './NotificationBell.svelte';
 	import Sidebar from './Sidebar.svelte';
 	import Tour from './Tour.svelte';
+	import { tour } from '#lib/guide.svelte.ts';
 	import CommandPalette from './CommandPalette.svelte';
 	import { cardMotion } from '#lib/motion.ts';
 
 	let { children }: { children: Snippet } = $props();
 	let drawer: HTMLDialogElement;
 	let collapsed = $state(false);
-	let tour: Tour;
 	let palette: CommandPalette;
 
 	function startTour() {
 		drawer.close();
-		tour.open();
+		tour.step = 0;
 	}
 
 	afterNavigate(() => drawer?.close());
@@ -57,5 +57,5 @@
 	</div>
 </div>
 
-<Tour bind:this={tour} />
+<Tour />
 <CommandPalette bind:this={palette} />

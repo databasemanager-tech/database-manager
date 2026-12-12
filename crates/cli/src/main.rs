@@ -1,6 +1,8 @@
 //! `dbm`: the command line of KeepProven. It signs in with an API token and talks to the
 //! server the way the web app does, encrypted when the server's key is pinned.
 
+mod mcp;
+
 use std::{env, process::ExitCode, time::Duration};
 
 use dbm_shared::{
@@ -18,6 +20,7 @@ const USAGE: &str = "usage: dbm <command> [--json]
           [--until <RFC 3339>] [--wait]
   jobs                             list the newest jobs
   job <id> [--wait]                show one job
+  mcp                              serve an AI assistant over stdin and stdout (MCP)
 
 environment:
   DBM_SERVER_URL          https://your-server
@@ -60,6 +63,10 @@ impl Server {
         let (key, token) = (self.key.as_deref(), Some(self.token.as_str()));
         let reply = match method {
             "GET" => self.api.get(path, key, token).await?,
+            "PUT" => {
+                let body = body.unwrap_or_else(|| json!({}));
+                self.api.put(path, key, token, &body).await?
+            }
             _ => {
                 let body = body.unwrap_or_else(|| json!({}));
                 self.api.post(path, key, token, &body).await?
@@ -199,6 +206,10 @@ async fn run(args: Args) -> Result<bool> {
         }
     };
     match words.as_slice() {
+        ["mcp"] => {
+            mcp::serve(server).await?;
+            Ok(true)
+        }
         ["backups"] => {
             list(
                 "/api/backups",

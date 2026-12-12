@@ -295,6 +295,42 @@
 	.menu-item {
 		@apply flex min-h-9 w-full items-center gap-2.5 rounded-lg px-2.5 text-left hover:bg-muted;
 	}
+	/* The tour's card sits in a corner (a sheet on phones) and leaves the page usable. */
+	.tour-card {
+		@apply fixed inset-x-2 top-auto bottom-2 m-0 max-h-[60dvh] w-auto overflow-y-auto rounded-xl border-2 border-brand bg-surface p-4 text-ink shadow-xl sm:left-auto sm:right-4 sm:bottom-4 sm:w-96;
+	}
+	.tour-progress {
+		@apply block h-1.5 w-full appearance-none overflow-hidden rounded-full border-0 bg-muted;
+	}
+	.tour-progress::-webkit-progress-bar {
+		@apply bg-muted;
+	}
+	.tour-progress::-webkit-progress-value {
+		@apply bg-brand;
+	}
+	.tour-progress::-moz-progress-bar {
+		@apply bg-brand;
+	}
+	/* Room to scroll what the card would otherwise cover. */
+	body:has(.tour-card:popover-open) main {
+		padding-bottom: 65dvh;
+	}
+	[data-tour-target] {
+		outline: 3px solid var(--color-brand);
+		outline-offset: 4px;
+		border-radius: 0.5rem;
+		animation: tour-ring 1.6s ease-in-out infinite;
+	}
+	@keyframes tour-ring {
+		50% {
+			outline-offset: 9px;
+		}
+	}
+	@media (prefers-reduced-motion: reduce) {
+		[data-tour-target] {
+			animation: none;
+		}
+	}
 }
 
 @layer base {

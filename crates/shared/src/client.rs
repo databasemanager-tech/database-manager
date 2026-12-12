@@ -82,6 +82,18 @@ impl Api {
             .await
     }
 
+    pub async fn put(
+        &self,
+        path: &str,
+        server_key: Option<&[u8]>,
+        bearer: Option<&str>,
+        body: &impl Serialize,
+    ) -> Result<Reply> {
+        let body = serde_json::to_vec(body)?;
+        self.send(Method::PUT, path, server_key, bearer, Some(body))
+            .await
+    }
+
     pub async fn get(
         &self,
         path: &str,

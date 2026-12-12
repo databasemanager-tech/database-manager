@@ -29,8 +29,8 @@ const MAX_DAYS: i64 = 365;
 const MAX_PER_USER: i64 = 20;
 const PER_MINUTE: u32 = 120;
 
-/// Everything a token may call. Accounts, passwords, keys, licenses, billing and
-/// configuration are for signed-in people only.
+/// Everything a token may call. Accounts, passwords, keys, licenses, billing, secrets and
+/// deleting are for signed-in people only.
 const ALLOWED: &[(Method, &str)] = &[
     (Method::GET, "/api/database-servers"),
     (Method::GET, "/api/destinations"),
@@ -42,6 +42,13 @@ const ALLOWED: &[(Method, &str)] = &[
     (Method::GET, "/api/jobs"),
     (Method::GET, "/api/jobs/{id}"),
     (Method::POST, "/api/jobs/{id}/cancel"),
+];
+
+/// Added for a token made to set things up, such as for an AI assistant: backup entries, their
+/// schedules and retention. Still nothing that carries a secret and nothing that deletes.
+const CONFIGURE: &[(Method, &str)] = &[
+    (Method::POST, "/api/backups"),
+    (Method::PUT, "/api/backups/{id}"),
 ];
 
 /// Requests per token in the current minute.
@@ -67,10 +74,13 @@ pub fn bearer(parts: &Parts) -> Option<&str> {
         .strip_prefix("Bearer ")
 }
 
+/// The owner of a token, then the token itself and whether it may change backup entries.
+type Found = (Uuid, String, String, String, Uuid, Uuid, String, bool);
+
 /// Who a token stands for, if it may make this request.
 pub async fn user(state: &AppState, parts: &Parts, token: &str) -> Result<User, Error> {
-    let found: Option<(Uuid, String, String, String, Uuid, Uuid, String)> = sqlx::query_as(
-        "SELECT u.id, u.name, u.email, coalesce(m.role, u.role), k.tenant_id, k.id, k.name
+    let found: Option<Found> = sqlx::query_as(
+        "SELECT u.id, u.name, u.email, coalesce(m.role, u.role), k.tenant_id, k.id, k.name, k.configure
          FROM api_tokens k JOIN users u ON u.id = k.user_id
          JOIN tenants t ON t.id = k.tenant_id
          JOIN tenants home ON home.id = u.tenant_id
@@ -82,13 +92,15 @@ pub async fn user(state: &AppState, parts: &Parts, token: &str) -> Result<User, 
     .bind(token_hash(token))
     .fetch_optional(&state.sys)
     .await?;
-    let (id, name, email, role, tenant_id, key, key_name) = found.ok_or(Error::Unauthorized)?;
+    let (id, name, email, role, tenant_id, key, key_name, configure) =
+        found.ok_or(Error::Unauthorized)?;
     let route = parts
         .extensions
         .get::<MatchedPath>()
         .map(MatchedPath::as_str);
     let listed = ALLOWED
         .iter()
+        .chain(if configure { CONFIGURE } else { &[] })
         .any(|(method, path)| *method == parts.method && Some(*path) == route);
     if !listed {
         return Err(Error::Forbidden);
@@ -120,6 +132,7 @@ pub struct Token {
     id: Uuid,
     name: String,
     owner: String,
+    configure: bool,
     #[serde(with = "time::serde::rfc3339")]
     created_at: OffsetDateTime,
     #[serde(with = "time::serde::rfc3339")]
@@ -131,7 +144,7 @@ pub struct Token {
 /// One's own tokens; an administrator sees the whole team's, to be able to remove them.
 pub async fn list(State(app): State<AppState>, Auth(me): Auth) -> Result<Json<Vec<Token>>, Error> {
     let rows = sqlx::query_as(
-        "SELECT k.id, k.name, u.name AS owner, k.created_at, k.expires_at, k.last_used_at
+        "SELECT k.id, k.name, u.name AS owner, k.configure, k.created_at, k.expires_at, k.last_used_at
          FROM api_tokens k JOIN users u ON u.id = k.user_id
          WHERE k.tenant_id = $1 AND ($2 OR k.user_id = $3)
          ORDER BY k.created_at DESC LIMIT 200",
@@ -148,6 +161,9 @@ pub async fn list(State(app): State<AppState>, Auth(me): Auth) -> Result<Json<Ve
 pub struct NewToken {
     name: String,
     days: i64,
+    /// May also create and edit backup entries.
+    #[serde(default)]
+    configure: bool,
 }
 
 #[derive(Serialize)]
@@ -179,17 +195,21 @@ pub async fn create(
     }
     let token = format!("{PREFIX}{}", new_token());
     sqlx::query(
-        "INSERT INTO api_tokens (tenant_id, user_id, name, token_hash, expires_at)
-         VALUES ($1, $2, $3, $4, now() + make_interval(days => $5))",
+        "INSERT INTO api_tokens (tenant_id, user_id, name, token_hash, expires_at, configure)
+         VALUES ($1, $2, $3, $4, now() + make_interval(days => $5), $6)",
     )
     .bind(me.tenant_id)
     .bind(me.id)
     .bind(&name)
     .bind(token_hash(&token))
     .bind(body.days as i32)
+    .bind(body.configure)
     .execute(&app.db)
     .await?;
-    let target = format!("API token {name}");
+    let target = match body.configure {
+        true => format!("API token {name} that may change backup entries"),
+        false => format!("API token {name}"),
+    };
     audit::record(&app.db, Some(&me), "create", &target, &ip, true).await?;
     Ok((StatusCode::CREATED, Json(Created { token })))
 }
