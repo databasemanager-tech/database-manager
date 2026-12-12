@@ -73,7 +73,7 @@ services:
       - ${DBM_SQLITE_DIR:-sqlite}:/sqlite
       - ${DBM_PGDATA_DIR:-pgdata}:/pgdata
     depends_on: [server]
-    restart: on-failure
+    restart: unless-stopped
 
   caddy:
     profiles: [https] # see deploy/Caddyfile

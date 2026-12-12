@@ -79,7 +79,7 @@ services:
       # PostgreSQL cluster restores are written here as data directories.
       - ${DBM_PGDATA_DIR:-pgdata}:/pgdata
     depends_on: [server]
-    restart: on-failure
+    restart: unless-stopped
 
   caddy:
     profiles: [https] # see deploy/Caddyfile
