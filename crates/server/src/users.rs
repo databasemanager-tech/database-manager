@@ -66,12 +66,13 @@ pub async fn create(
     Json(body): Json<NewUser>,
 ) -> Result<(StatusCode, Json<User>), Error> {
     me.require_admin()?;
-    let limits = plan::limits(&app, me.tenant_id).await?;
-    let used = plan::usage(&app, me.tenant_id).await?.users;
-    plan::allow(used < limits.users, "plan_users")?;
     let (name, email) = normalize_account(&body.name, &body.email)?;
     check_password_rules(&body.password)?;
     let hash = hash_password(&app, body.password).await?;
+    let limits = plan::limits(&app, me.tenant_id).await?;
+    let _creating = app.creating.lock().await;
+    let used = plan::usage(&app, me.tenant_id).await?.users;
+    plan::allow(used < limits.users, "plan_users")?;
     let user = sqlx::query_as::<_, User>(
         "INSERT INTO users (name, email, password_hash, role, tenant_id) VALUES ($1, $2, $3, $4, $5)
          ON CONFLICT (email) DO NOTHING RETURNING id, name, email, role, tenant_id",
@@ -141,6 +142,21 @@ pub async fn update(
         audit::record(&mut *tx, Some(&me), "update", &target, &ip, true).await?;
         tx.commit().await?;
         return Ok(StatusCode::NO_CONTENT);
+    }
+    // Changing an address hands the account to whoever reads it, with all it can do.
+    if id != me.id {
+        let shared: Option<bool> = sqlx::query_scalar(
+            "SELECT email <> $2 AND reaches_beyond_home(id) FROM users
+             WHERE id = $1 AND tenant_id = $3",
+        )
+        .bind(id)
+        .bind(&email)
+        .bind(me.tenant_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if shared == Some(true) {
+            return Err(Error::Invalid("email_shared"));
+        }
     }
     let found = sqlx::query(
         "UPDATE users SET name = $2, email = $3, role = $4 WHERE id = $1 AND tenant_id = $5",

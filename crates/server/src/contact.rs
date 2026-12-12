@@ -59,7 +59,9 @@ pub async fn send(
     let company = field(&body.company, 120, true, "contact_company")?;
     let country = field(&body.country, 80, false, "contact_country")?;
     let phone = phone(&body.phone)?;
-    if !app.guard.attempt(&format!("contact|{ip}")) || !take_daily_mail(&app, &email).await? {
+    // Counted apart: a form anyone can fill must not use up an address's reset mails.
+    let key = format!("contact:{email}");
+    if !app.guard.attempt(&format!("contact|{ip}")) || !take_daily_mail(&app, &key).await? {
         return Err(Error::TooManyAttempts);
     }
     let text = format!(

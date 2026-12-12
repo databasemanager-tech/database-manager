@@ -107,6 +107,10 @@ pub struct AppState {
     events: events::Sender,
     /// Checks license keys; the vendor's key unless a test brings its own.
     license_key: Arc<[u8]>,
+    /// Held from counting to inserting, so parallel requests cannot all pass one plan limit.
+    // shortcut: one server process and one lock for all teams; use an advisory lock per team
+    // if the server is ever run more than once.
+    creating: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl AppState {
@@ -123,6 +127,7 @@ impl AppState {
             master: Arc::new(master),
             events: events::channel(),
             license_key: license::vendor_key().into(),
+            creating: Arc::default(),
         }
     }
 

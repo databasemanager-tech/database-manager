@@ -164,6 +164,7 @@ pub async fn create_server(
         body.ssh_config_id.is_none() || limits.ssh_tunnel,
         "plan_tunnel",
     )?;
+    let _creating = app.creating.lock().await;
     let used = plan::usage(&app, me.tenant_id).await?.databases;
     plan::allow(used < limits.databases, "plan_databases")?;
     let secret = sealed_bytes(&body.secret)?;
@@ -463,6 +464,7 @@ pub async fn create_destination(
     body.options.check_lock(&body.kind)?;
     let limits = plan::limits(&app, me.tenant_id).await?;
     plan::allow(limits.storage.contains(&body.kind.as_str()), "plan_storage")?;
+    let _creating = app.creating.lock().await;
     let used = plan::usage(&app, me.tenant_id).await?.destinations;
     plan::allow(used < limits.destinations, "plan_destinations")?;
     let secret = sealed_bytes(&body.secret)?;

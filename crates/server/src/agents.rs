@@ -93,6 +93,7 @@ pub async fn create_token(
         return Err(Error::Invalid("name"));
     }
     let limits = plan::limits(&app, me.tenant_id).await?;
+    let _creating = app.creating.lock().await;
     let used = plan::usage(&app, me.tenant_id).await?.agents;
     plan::allow(used < limits.agents, "plan_agents")?;
     let taken: bool = sqlx::query_scalar(

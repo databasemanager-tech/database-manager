@@ -21,6 +21,7 @@
 	let forgot = $state(false);
 	let resetEnabled = $state(false);
 	let resetToken = $state('');
+	let verifyToken = $state('');
 	let notice = $state('');
 	let signupEnabled = $state(false);
 	let sent = $state(false);
@@ -94,7 +95,10 @@
 			if (reset && resetEnabled) resetToken = reset;
 			siteKey = state.turnstile_site_key ?? '';
 			const link = new URLSearchParams(location.search).get('verify');
-			if (link && signupEnabled) await confirm(link);
+			if (link && signupEnabled) {
+				verifyToken = link;
+				setup = false;
+			}
 			if (failed) error = errorText(new ApiError(failed));
 		} catch (e) {
 			server = 'offline';
@@ -128,21 +132,6 @@
 		}
 	}
 
-	// The link in the confirmation e-mail opens /login?verify=<token>.
-	async function confirm(token: string) {
-		busy = true;
-		try {
-			await request('POST', '/auth/verify', { token });
-			done = true;
-			await goto(home(), { invalidateAll: true });
-		} catch (e) {
-			error = errorText(e);
-			history.replaceState(null, '', location.pathname);
-		} finally {
-			busy = false;
-		}
-	}
-
 	const keys = (event: Event) => {
 		if (event instanceof KeyboardEvent) capsLock = event.getModifierState?.('CapsLock') ?? false;
 	};
@@ -156,6 +145,12 @@
 				const { url } = await request<{ url: string }>('POST', '/auth/oauth/join', { token: join, company, accept_terms: acceptTerms });
 				done = true;
 				return location.assign(url);
+			}
+			// The link in the confirmation e-mail opens /login?verify=<token>.
+			if (verifyToken) {
+				await request('POST', '/auth/verify', { token: verifyToken, password });
+				done = true;
+				return await goto(home(), { invalidateAll: true });
 			}
 			if (resetToken) {
 				await request('POST', '/auth/reset', { token: resetToken, password });
@@ -177,6 +172,11 @@
 			await goto(home(), { invalidateAll: true });
 		} catch (e) {
 			error = errorText(e);
+			// A dead link: back to the usual form.
+			if (e instanceof ApiError && e.code === 'signup_token') {
+				verifyToken = '';
+				history.replaceState(null, '', location.pathname);
+			}
 			widget?.reset();
 			shake(card);
 		} finally {
@@ -186,7 +186,7 @@
 
 </script>
 
-<svelte:head><title>{t(resetToken ? 'login.resetTitle' : forgot ? 'login.forgotTitle' : signup ? 'login.signup' : setup ? 'login.setup' : 'login.title')} · KeepProven</title></svelte:head>
+<svelte:head><title>{t(verifyToken ? 'login.verifyTitle' : resetToken ? 'login.resetTitle' : forgot ? 'login.forgotTitle' : signup ? 'login.signup' : setup ? 'login.setup' : 'login.title')} · KeepProven</title></svelte:head>
 
 <div class="grid min-h-dvh lg:grid-cols-[1.1fr_1fr]">
 	<!-- Form first in the DOM: it is what people came for, and what a phone shows first. -->
@@ -215,8 +215,8 @@
 			<form bind:this={card} class="card w-full max-w-md p-6 shadow-xl sm:p-8" onsubmit={submit} onkeydown={keys} onkeyup={keys} {@attach enter}>
 				<Logo size={48} class="mb-4" />
 				<p class="text-sm font-medium text-brand" data-enter>{t(`login.greeting.${greeting}`)}</p>
-				<h1 class="text-2xl font-bold tracking-tight">{t(join ? 'login.joinTitle' : resetToken ? 'login.resetTitle' : forgot ? 'login.forgotTitle' : signup ? 'login.signup' : setup ? 'login.setup' : 'login.welcome')}</h1>
-				<p class="mt-1 mb-5 text-sm text-dim" data-enter>{t(join ? 'login.joinHint' : resetToken ? 'login.resetHint' : forgot ? 'login.forgotHint' : signup ? 'login.signupHint' : setup ? 'login.setupHint' : 'login.hint')}</p>
+				<h1 class="text-2xl font-bold tracking-tight">{t(join ? 'login.joinTitle' : verifyToken ? 'login.verifyTitle' : resetToken ? 'login.resetTitle' : forgot ? 'login.forgotTitle' : signup ? 'login.signup' : setup ? 'login.setup' : 'login.welcome')}</h1>
+				<p class="mt-1 mb-5 text-sm text-dim" data-enter>{t(join ? 'login.joinHint' : verifyToken ? 'login.verifyHint' : resetToken ? 'login.resetHint' : forgot ? 'login.forgotHint' : signup ? 'login.signupHint' : setup ? 'login.setupHint' : 'login.hint')}</p>
 				{#if sent}
 					<div class="mb-3 rounded-lg border border-line p-4 text-sm" role="status">
 						<p class="flex items-center gap-2 text-base font-semibold"><Icon name="send" class="text-ok" />{t('login.sentTitle')}</p>
@@ -241,7 +241,7 @@
 					{#if setup || signup}
 						<label class="mb-3 block text-sm font-medium">{t('col.name')}<input class="input mt-1 min-h-11" name="name" autocomplete="name" maxlength="100" required bind:value={name} /></label>
 					{/if}
-					{#if !resetToken && !join}<label class="mb-3 block text-sm font-medium">Email<input class="input mt-1 min-h-11" type="email" name="email" autocomplete="username" required bind:value={email} /></label>{/if}
+					{#if !resetToken && !verifyToken && !join}<label class="mb-3 block text-sm font-medium">Email<input class="input mt-1 min-h-11" type="email" name="email" autocomplete="username" required bind:value={email} /></label>{/if}
 					{#if join}
 						<!-- The provider already proved who this is. -->
 					{:else if setup || signup || resetToken}
@@ -270,21 +270,21 @@
 						</span>
 					</label>
 				{/if}
-				{#if siteKey && !resetToken && !join}<Turnstile bind:this={widget} {siteKey} action={forgot ? 'forgot' : signup ? 'signup' : setup ? 'setup' : 'login'} bind:token />{/if}
+				{#if siteKey && !resetToken && !verifyToken && !join}<Turnstile bind:this={widget} {siteKey} action={forgot ? 'forgot' : signup ? 'signup' : setup ? 'setup' : 'login'} bind:token />{/if}
 
 				<p class="mb-3 flex items-center gap-2 rounded-lg border border-bad p-3 text-sm text-bad empty:hidden" role="alert">{error}</p>
 
 				<div data-enter>
-					<button type="submit" class="btn btn-primary min-h-11 w-full text-base" disabled={busy || server === 'offline' || (!!siteKey && !resetToken && !join && !token)}>
+					<button type="submit" class="btn btn-primary min-h-11 w-full text-base" disabled={busy || server === 'offline' || (!!siteKey && !resetToken && !verifyToken && !join && !token)}>
 						{#if done}
 							<Icon name="check" />{t('login.success')}
 						{:else if busy}
 							<Icon name="spin" class="motion-safe:animate-spin" />{t('login.checking')}
 						{:else}
-							{t(resetToken ? 'login.resetSave' : forgot ? 'login.forgotSend' : join ? 'login.joinCreate' : signup ? 'login.signupCreate' : setup ? 'login.create' : 'login.title')}<Icon name="chevron" size={16} />
+							{t(verifyToken ? 'login.verifySave' : resetToken ? 'login.resetSave' : forgot ? 'login.forgotSend' : join ? 'login.joinCreate' : signup ? 'login.signupCreate' : setup ? 'login.create' : 'login.title')}<Icon name="chevron" size={16} />
 						{/if}
 					</button>
-					{#if !setup && !signup && !resetToken && !join}
+					{#if !setup && !signup && !resetToken && !verifyToken && !join}
 						{#if resetEnabled}
 							<p class="mt-4 text-center text-sm"><button type="button" class="text-brand underline underline-offset-2" onclick={() => { forgot = !forgot; sent = false; notice = ''; error = ''; }}>{t(forgot ? 'login.backToSignIn' : 'login.forgotLink')}</button></p>
 						{:else}
@@ -293,7 +293,7 @@
 					{/if}
 				</div>
 				{/if}
-				{#if providers.length && !setup && !forgot && !resetToken && !join && !sent}
+				{#if providers.length && !setup && !forgot && !resetToken && !verifyToken && !join && !sent}
 					<p class="my-4 flex items-center gap-3 text-xs text-dim before:h-px before:flex-1 before:bg-line after:h-px after:flex-1 after:bg-line">{t('login.or')}</p>
 					<div class="grid gap-2">
 						{#each providers as name (name)}
@@ -303,7 +303,7 @@
 						{/each}
 					</div>
 				{/if}
-				{#if signupEnabled && !setup && !forgot && !resetToken && !join}
+				{#if signupEnabled && !setup && !forgot && !resetToken && !verifyToken && !join}
 					<p class="mt-4 text-center text-sm">
 						<button type="button" class="text-brand underline underline-offset-2" onclick={() => { signup = !signup; forgot = false; sent = false; notice = ''; error = ''; }}>{t(signup ? 'login.haveAccount' : 'login.noAccount')}</button>
 					</p>

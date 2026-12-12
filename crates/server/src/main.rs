@@ -60,6 +60,8 @@ fn public_url() -> Result<Option<String>, Box<dyn std::error::Error>> {
     Ok(Some(url.as_str().trim_end_matches('/').to_owned()))
 }
 
+const PRIVATE_WEBHOOKS: bool = true;
+
 fn flag(name: &str, default: bool) -> bool {
     env::var(name).map_or(default, |v| v == "true" || v == "1")
 }
@@ -153,7 +155,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         turnstile: turnstile()?,
         e2ee_required,
         telegram_api: TELEGRAM_API.into(),
-        private_webhooks: flag("DBM_PRIVATE_WEBHOOKS", true),
+        private_webhooks: flag("DBM_PRIVATE_WEBHOOKS", PRIVATE_WEBHOOKS),
         smtp: smtp()?,
         public_url: public_url()?,
         extra_recipient: match env::var("DBM_BACKUP_EXTRA_RECIPIENT")

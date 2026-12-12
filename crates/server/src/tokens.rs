@@ -73,8 +73,10 @@ pub async fn user(state: &AppState, parts: &Parts, token: &str) -> Result<User, 
         "SELECT u.id, u.name, u.email, coalesce(m.role, u.role), k.tenant_id, k.id, k.name
          FROM api_tokens k JOIN users u ON u.id = k.user_id
          JOIN tenants t ON t.id = k.tenant_id
+         JOIN tenants home ON home.id = u.tenant_id
          LEFT JOIN memberships m ON m.user_id = u.id AND m.tenant_id = k.tenant_id
          WHERE k.token_hash = $1 AND k.expires_at > now() AND t.suspended_at IS NULL
+           AND home.suspended_at IS NULL
            AND (u.tenant_id = k.tenant_id OR m.tenant_id IS NOT NULL)",
     )
     .bind(token_hash(token))

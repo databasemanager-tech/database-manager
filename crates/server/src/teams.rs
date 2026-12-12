@@ -286,6 +286,7 @@ pub async fn accept(
     // The limit is the inviting team's.
     crate::tenant::enter(tenant);
     let limits = plan::limits(&app, tenant).await?;
+    let _creating = app.creating.lock().await;
     let used = plan::usage(&app, tenant).await?.users;
     plan::allow(used < limits.users, "plan_users")?;
     let mut tx = app.sys.begin().await?;

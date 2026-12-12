@@ -155,7 +155,11 @@ pub async fn hash_password(state: &AppState, password: String) -> Result<String,
     .map_err(|e| Error::Internal(e.to_string()))
 }
 
-async fn verify_password(state: &AppState, password: String, hash: String) -> Result<bool, Error> {
+pub(crate) async fn verify_password(
+    state: &AppState,
+    password: String,
+    hash: String,
+) -> Result<bool, Error> {
     let _permit = state
         .guard
         .hashing
@@ -470,6 +474,13 @@ pub async fn setup(
 ) -> Result<(CookieJar, Json<User>), Error> {
     let (name, email) = normalize_account(&body.name, &body.email)?;
     check_password_rules(&body.password)?;
+    // Refused before any hashing: once set up, this route must cost a caller nothing of ours.
+    let taken: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM users)")
+        .fetch_one(&app.sys)
+        .await?;
+    if taken {
+        return Err(Error::Conflict("already_set_up"));
+    }
     check_human(&app, body.turnstile_token.as_deref(), "setup", &ip).await?;
     let hash = hash_password(&app, body.password).await?;
 
