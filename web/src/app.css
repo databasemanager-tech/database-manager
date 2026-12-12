@@ -344,13 +344,11 @@
 		@apply m-0 h-dvh max-h-dvh w-64 border-r border-line bg-surface text-ink;
 		overscroll-behavior: contain;
 	}
-	/* Printing an invoice: only the invoice is visible, on a plain A4 page. */
+	/* Printing a report: only the report is visible, on a plain A4 page. */
 	@media print {
 		body * {
 			visibility: hidden;
 		}
-		.invoice,
-		.invoice *,
 		.printable,
 		.printable * {
 			visibility: visible;
@@ -360,13 +358,6 @@
 			position: absolute;
 			inset: 0 0 auto 0;
 			padding: 12mm;
-		}
-		.invoice {
-			position: absolute;
-			inset: 0 0 auto 0;
-			max-width: none !important;
-			border: 0 !important;
-			border-radius: 0 !important;
 		}
 	}
 	dialog::backdrop {

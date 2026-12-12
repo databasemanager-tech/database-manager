@@ -139,13 +139,14 @@ export async function openStream(path: string, onLine: (line: string) => void, s
 export type Role = 'admin' | 'operator' | 'viewer';
 export type User = { id: string; name: string; email: string; role: Role };
 export type AuthState = { setup_required: boolean; user: User | null; turnstile_site_key: string | null; signup_enabled: boolean; reset_enabled: boolean; platform_admin: boolean; timezone: string; lang: 'id' | 'en' | null; legal_url: string | null; sso_url: string | null; app_url: string | null; providers: ('google' | 'github')[] };
-export type Price = { plan: 'plus' | 'max' | 'starter'; amount: number; usd_cents: number | null; regular: number | null; label: string | null; ends_at: string | null; spots_left: number | null; staged: boolean };
+/** What a plan costs, in US cents. */
+export type Price = { plan: 'plus' | 'max' | 'starter'; usd_cents: number };
 export type AddonKind = 'agent' | 'databases' | 'destinations' | 'users';
-export type AddonPrice = { kind: AddonKind; amount: number; usd_cents: number | null };
-export type AddonInfo = { kind: AddonKind; unit: number; cap: number; held: number; amount: number | null; usd_cents: number | null; until: string | null };
+export type AddonPrice = { kind: AddonKind; usd_cents: number };
+export type AddonInfo = { kind: AddonKind; unit: number; cap: number; held: number; usd_cents: number | null; until: string | null };
 /** The plan picked on the landing page, kept until Settings has offered it. */
 export const PLAN_KEY = 'dbm.plan';
-export type PriceRow = { id: string; plan: 'plus' | 'max' | 'starter'; amount: number; usd_cents: number | null; upto: number | null; label: string | null; starts_at: string | null; ends_at: string | null };
+export type PriceRow = { id: string } & Price;
 export type PlatformTenant = { id: string; name: string; slug: string; plan: string; suspended: boolean; created_at: string; users: number; agents: number; databases: number };
 export type Team = { id: string; name: string; role: string; home: boolean };
 export type Teams = { active: string; teams: Team[]; invitations: { id: string; team: string; role: string }[]; unproven: boolean; can_create: boolean };

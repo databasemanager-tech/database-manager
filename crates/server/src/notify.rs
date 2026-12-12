@@ -191,47 +191,32 @@ async fn public_addresses(url: &Url) -> Result<Vec<SocketAddr>, String> {
 
 /// The error text is safe to store and show: it never contains an address or a password.
 pub async fn mail(app: &AppState, to: &str, subject: &str, message: &str) -> Result<(), String> {
-    mail_with(app, to, subject, message, None, None).await
+    mail_with(app, to, subject, message, None).await
 }
 
-/// `html` goes along as an alternative to `message`; `attachment` is a PDF: its file name and
-/// bytes.
+/// `html` goes along as an alternative to `message`.
 pub async fn mail_with(
     app: &AppState,
     to: &str,
     subject: &str,
     message: &str,
     html: Option<String>,
-    attachment: Option<(String, Vec<u8>)>,
 ) -> Result<(), String> {
     use lettre::{
         AsyncTransport, Message,
-        message::{Attachment, MultiPart, SinglePart, header::ContentType},
+        message::{MultiPart, header::ContentType},
     };
     let smtp = app.config.smtp.as_ref().ok_or("e-mail is not set up")?;
     let builder = Message::builder()
         .from(smtp.from.clone())
         .to(to.parse().map_err(|_| "invalid address".to_owned())?)
         .subject(subject);
-    let alternative = html.map(|html| MultiPart::alternative_plain_html(message.to_owned(), html));
-    let mail = match (alternative, attachment) {
-        (None, None) => builder
+    let mail = match html {
+        None => builder
             .header(ContentType::TEXT_PLAIN)
             .body(message.to_owned()),
-        (Some(body), None) => builder.multipart(body),
-        (body, Some((name, bytes))) => {
-            let pdf = Attachment::new(name).body(
-                bytes,
-                ContentType::parse("application/pdf").expect("a valid type"),
-            );
-            let mixed = MultiPart::mixed();
-            builder.multipart(
-                match body {
-                    Some(body) => mixed.multipart(body),
-                    None => mixed.singlepart(SinglePart::plain(message.to_owned())),
-                }
-                .singlepart(pdf),
-            )
+        Some(html) => {
+            builder.multipart(MultiPart::alternative_plain_html(message.to_owned(), html))
         }
     }
     .map_err(|_| "cannot build the message".to_owned())?;
