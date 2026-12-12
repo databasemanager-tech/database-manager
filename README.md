@@ -5,6 +5,9 @@ Rust (server and agent), PostgreSQL and SvelteKit.
 
 Still young: try a restore before you rely on it.
 
+**Installation guide** with commands and screenshots for Community, Commercial Starter and
+Enterprise: <https://docs.keepproven.com> ([Bahasa Indonesia](https://docs.keepproven.com/id)).
+
 ## Features
 
 Done:
