@@ -328,6 +328,8 @@ All settings are in `.env`, see [.env.example](.env.example).
   and the backup keys somewhere else.
 - Update (when built from source) with `git pull`, then `docker compose --profile https --profile agent up -d --build`.
   Migrations run on start. Take a dump first.
+- Slow? `docker compose exec -T db psql -U dbm -d dbm < deploy/db-audit.sql` lists the costly
+  queries, large tables, unused indexes and vacuum state.
 
 ## Keys and agents
 

@@ -217,26 +217,54 @@ const VERIFY_DAYS: i32 = 7;
 /// flooding the agent or the storage. New backups are checked first, then the longest unchecked.
 async fn verify(app: &AppState) -> Result<(), Error> {
     let due: Vec<(Uuid, Uuid, Uuid, String, String, Uuid)> = sqlx::query_as(
-        "WITH stored AS (
-             SELECT id, tenant_id, server_name, object_key, destination_id, verified_at, verify_failed_at, created_at
-             FROM snapshots
-             UNION ALL
-             SELECT s.id, s.tenant_id, s.server_name, s.object_key, c.destination_id, c.verified_at,
-                    c.verify_failed_at, c.created_at
-             FROM snapshot_copies c JOIN snapshots s ON s.id = c.snapshot_id
-         )
-         SELECT DISTINCT ON (s.tenant_id) s.id, s.tenant_id, d.agent_id, s.server_name, s.object_key, s.destination_id
-         FROM stored s JOIN destinations d ON d.id = s.destination_id
-         WHERE ((s.verified_at IS NULL AND s.created_at < now() - interval '1 hour')
-                OR s.verified_at < now() - make_interval(days => $1))
-           AND (s.verify_failed_at IS NULL OR s.verify_failed_at < now() - interval '1 day')
-           AND s.tenant_id NOT IN (SELECT id FROM tenants WHERE suspended_at IS NOT NULL)
-           AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.tenant_id = s.tenant_id
+        // Team by team, so each branch reads one index range instead of every stored backup.
+        "SELECT s.id, t.id, d.agent_id, s.server_name, s.object_key, s.destination_id
+         FROM tenants t
+         CROSS JOIN LATERAL (
+             SELECT * FROM (
+               (SELECT s.id, s.server_name, s.object_key, s.destination_id, s.verified_at, s.created_at
+                FROM snapshots s
+                WHERE s.tenant_id = t.id AND s.verified_at IS NULL AND s.created_at < now() - interval '1 hour'
+                  AND (s.verify_failed_at IS NULL OR s.verify_failed_at < now() - interval '1 day')
+                  AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.snapshot_id = s.id
+                                  AND (j.status IN ('pending', 'running')
+                                       OR (j.kind = 'delete_snapshot' AND j.created_at > now() - interval '6 hours')))
+                ORDER BY s.verified_at NULLS FIRST, s.created_at DESC LIMIT 1)
+               UNION ALL
+               (SELECT s.id, s.server_name, s.object_key, s.destination_id, s.verified_at, s.created_at
+                FROM snapshots s
+                WHERE s.tenant_id = t.id AND s.verified_at < now() - make_interval(days => $1)
+                  AND (s.verify_failed_at IS NULL OR s.verify_failed_at < now() - interval '1 day')
+                  AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.snapshot_id = s.id
+                                  AND (j.status IN ('pending', 'running')
+                                       OR (j.kind = 'delete_snapshot' AND j.created_at > now() - interval '6 hours')))
+                ORDER BY s.verified_at NULLS FIRST, s.created_at DESC LIMIT 1)
+               UNION ALL
+               (SELECT s.id, s.server_name, s.object_key, c.destination_id, c.verified_at, c.created_at
+                FROM snapshot_copies c JOIN snapshots s ON s.id = c.snapshot_id
+                WHERE c.tenant_id = t.id AND c.verified_at IS NULL AND c.created_at < now() - interval '1 hour'
+                  AND (c.verify_failed_at IS NULL OR c.verify_failed_at < now() - interval '1 day')
+                  AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.snapshot_id = s.id
+                                  AND (j.status IN ('pending', 'running')
+                                       OR (j.kind = 'delete_snapshot' AND j.created_at > now() - interval '6 hours')))
+                ORDER BY c.verified_at NULLS FIRST, c.created_at DESC LIMIT 1)
+               UNION ALL
+               (SELECT s.id, s.server_name, s.object_key, c.destination_id, c.verified_at, c.created_at
+                FROM snapshot_copies c JOIN snapshots s ON s.id = c.snapshot_id
+                WHERE c.tenant_id = t.id AND c.verified_at < now() - make_interval(days => $1)
+                  AND (c.verify_failed_at IS NULL OR c.verify_failed_at < now() - interval '1 day')
+                  AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.snapshot_id = s.id
+                                  AND (j.status IN ('pending', 'running')
+                                       OR (j.kind = 'delete_snapshot' AND j.created_at > now() - interval '6 hours')))
+                ORDER BY c.verified_at NULLS FIRST, c.created_at DESC LIMIT 1)
+             ) stored
+             ORDER BY verified_at NULLS FIRST, created_at DESC LIMIT 1
+         ) s
+         JOIN destinations d ON d.id = s.destination_id
+         WHERE t.suspended_at IS NULL
+           AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.tenant_id = t.id
                            AND j.kind = 'verify_snapshot' AND j.status IN ('pending', 'running'))
-           AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.snapshot_id = s.id
-                           AND (j.status IN ('pending', 'running')
-                                OR (j.kind = 'delete_snapshot' AND j.created_at > now() - interval '6 hours')))
-         ORDER BY s.tenant_id, s.verified_at NULLS FIRST, s.created_at DESC
+         ORDER BY t.id
          LIMIT 50",
     )
     .bind(VERIFY_DAYS)
@@ -272,8 +300,8 @@ async fn restore_tests(app: &AppState) -> Result<(), Error> {
          FROM backup_configs c
          JOIN database_servers d ON d.id = c.server_id
          JOIN agents a ON a.id = d.agent_id
-         JOIN LATERAL (SELECT * FROM snapshots x WHERE x.backup_config_id = c.id
-                       ORDER BY x.created_at DESC, x.id DESC LIMIT 1) s ON true
+         JOIN LATERAL (SELECT x.id, x.destination_id, x.object_key, x.locked_until FROM snapshots x
+                       WHERE x.backup_config_id = c.id ORDER BY x.created_at DESC, x.id DESC LIMIT 1) s ON true
          WHERE c.restore_test
            AND CASE WHEN a.version ~ '^[0-9]+\\.[0-9]+\\.[0-9]+$'
                     THEN string_to_array(a.version, '.')::int[] >= {SCRATCH_AGENT}

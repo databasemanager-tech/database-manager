@@ -49,6 +49,14 @@ pub fn scoped(system: &PgPool) -> PgPool {
         .after_connect(|conn, _| {
             Box::pin(async move {
                 sqlx::query("SET ROLE dbm_app").execute(&mut *conn).await?;
+                // A web request never needs long: a runaway query or a forgotten transaction
+                // must not keep one of the few connections.
+                sqlx::query("SET statement_timeout = '30s'")
+                    .execute(&mut *conn)
+                    .await?;
+                sqlx::query("SET idle_in_transaction_session_timeout = '60s'")
+                    .execute(&mut *conn)
+                    .await?;
                 // A new connection skips `before_acquire`, and opens inside the caller's task.
                 stamp(conn).await
             })

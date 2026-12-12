@@ -1,6 +1,19 @@
 services:
   db:
     image: postgres:19-alpine
+    # Query statistics for db-audit.sql, and planner costs for SSD storage.
+    command:
+      - postgres
+      - -c
+      - shared_preload_libraries=pg_stat_statements
+      - -c
+      - pg_stat_statements.track_utility=off
+      - -c
+      - track_io_timing=on
+      - -c
+      - random_page_cost=1.1
+      - -c
+      - work_mem=8MB
     environment:
       POSTGRES_USER: dbm
       POSTGRES_DB: dbm
