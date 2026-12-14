@@ -36,12 +36,20 @@ pub struct Person {
     role: String,
     /// Invited from another team: only the role here can be changed.
     guest: bool,
+    /// Whether two-step verification is on.
+    mfa: bool,
+    /// Empty for a guest: those belong to the account, not to this team.
+    job_title: String,
+    phone: String,
 }
 
 pub async fn list(State(app): State<AppState>, Auth(me): Auth) -> Result<Json<Vec<Person>>, Error> {
     me.require_admin()?;
     let users = sqlx::query_as(
-        "SELECT u.id, u.name, u.email, coalesce(m.role, u.role) AS role, m.user_id IS NOT NULL AS guest
+        "SELECT u.id, u.name, u.email, coalesce(m.role, u.role) AS role, m.user_id IS NOT NULL AS guest,
+                u.mfa_at IS NOT NULL AS mfa,
+                CASE WHEN m.user_id IS NULL THEN u.job_title ELSE '' END AS job_title,
+                CASE WHEN m.user_id IS NULL THEN u.phone ELSE '' END AS phone
          FROM users u LEFT JOIN memberships m ON m.user_id = u.id AND m.tenant_id = $1
          WHERE u.tenant_id = $1 OR m.tenant_id IS NOT NULL ORDER BY u.name LIMIT 500",
     )

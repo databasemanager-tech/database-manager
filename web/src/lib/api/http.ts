@@ -138,7 +138,9 @@ export async function openStream(path: string, onLine: (line: string) => void, s
 
 export type Role = 'admin' | 'operator' | 'viewer';
 export type User = { id: string; name: string; email: string; role: Role };
-export type AuthState = { setup_required: boolean; user: User | null; turnstile_site_key: string | null; signup_enabled: boolean; reset_enabled: boolean; platform_admin: boolean; timezone: string; lang: 'id' | 'en' | null; legal_url: string | null; sso_url: string | null; app_url: string | null; providers: ('google' | 'github')[] };
+export type AuthState = { setup_required: boolean; user: User | null; turnstile_site_key: string | null; signup_enabled: boolean; reset_enabled: boolean; platform_admin: boolean; timezone: string; lang: 'id' | 'en' | null; appearance: '' | 'system' | 'light' | 'dark'; accent: '' | 'indigo' | 'emerald' | 'rose' | 'amber'; avatar: number | null; legal_url: string | null; sso_url: string | null; app_url: string | null; providers: ('google' | 'github')[]; two_step: boolean; mfa_step: 'setup' | 'verify' | null };
+export type Profile = { job_title: string; phone: string; avatar: string | null };
+export type Device = { id: string; current: boolean; created_at: string; seen_at: string | null; ip: string; user_agent: string };
 /** What a plan costs, in US cents. */
 export type Price = { plan: 'plus' | 'max' | 'starter'; usd_cents: number };
 export type AddonKind = 'agent' | 'databases' | 'destinations' | 'users';

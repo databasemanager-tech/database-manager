@@ -44,7 +44,13 @@ async fn done(mut tx: Transaction<'static, Postgres>, what: &str) -> Result<(), 
 
 /// Every column encrypted with the master key: table, the column that names the row in the
 /// encryption context, and how to find the row again.
-const SEALED: [(&str, &str, &str, &str); 4] = [
+const SEALED: [(&str, &str, &str, &str); 5] = [
+    (
+        "mfa_factors",
+        "secret",
+        "SELECT id::text, secret FROM mfa_factors FOR UPDATE",
+        "UPDATE mfa_factors SET secret = $2 WHERE id = $1::uuid",
+    ),
     (
         "server_keys",
         "secret",

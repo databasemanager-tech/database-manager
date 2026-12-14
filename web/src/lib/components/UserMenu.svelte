@@ -58,7 +58,7 @@
 
 <div class="border-t border-line p-2">
 	<button type="button" class="flex w-full items-center gap-2.5 rounded-lg p-2 text-left text-sm hover:bg-muted" popovertarget="{id}-menu" aria-label={t('menu.account', { name: currentUser.name })}>
-		<Avatar name={currentUser.name} />
+		<Avatar name={currentUser.name} src={session.avatar} />
 		{#if !collapsed}
 			<span class="min-w-0 flex-1">
 				<span class="block truncate font-medium">{currentUser.name}</span>
@@ -70,7 +70,7 @@
 
 	<div bind:this={menu} id="{id}-menu" popover="auto" class="menu">
 		<div class="mb-1 flex items-center gap-2.5 border-b border-line px-2.5 py-2">
-			<Avatar name={currentUser.name} />
+			<Avatar name={currentUser.name} src={session.avatar} />
 			<span class="min-w-0">
 				<span class="block truncate font-semibold">{currentUser.name}</span>
 				<span class="block truncate text-xs text-dim">{currentUser.email}</span>

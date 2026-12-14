@@ -17,7 +17,7 @@
 	import { session } from '#lib/session.svelte.ts';
 
 	const blank = () => ({ name: '', email: '', password: '', role: 'viewer' as string });
-	type Person = User & { guest: boolean };
+	type Person = User & { guest: boolean; mfa: boolean; job_title: string; phone: string };
 	let users = $state<Person[]>([]);
 	let invitations = $state<Invitation[]>([]);
 	let invite = $state({ email: '', role: 'viewer' as string });
@@ -31,6 +31,8 @@
 	let editing = $state<Person>();
 	let modal: Modal;
 	let confirm: ConfirmDialog;
+	let resetting = $state<Person>();
+	let resetConfirm: ConfirmDialog;
 
 	async function load() {
 		try {
@@ -97,6 +99,17 @@
 		}
 	}
 
+	async function resetTwoStep() {
+		try {
+			await request('POST', `/users/${resetting!.id}/mfa/reset`);
+			toast(t('users.mfaReset.done', { name: resetting!.email }));
+			actionError = '';
+			await load();
+		} catch (e) {
+			actionError = errorText(e);
+		}
+	}
+
 	async function remove() {
 		try {
 			await request('DELETE', `/users/${removing!.id}`);
@@ -119,14 +132,16 @@
 
 <p class="mb-3 text-sm text-bad empty:hidden" role="alert">{actionError || loadError}</p>
 
-<DataTable label={t('nav.users')} columns={[t('col.name'), 'Email', 'Role', t('col.actions')]} rows={users}>
+<DataTable label={t('nav.users')} columns={[t('col.name'), 'Email', 'Role', ...(session.twoStep ? ['MFA'] : []), t('col.actions')]} rows={users}>
 	{#snippet cell(user, i)}
-		{#if i === 0}<strong>{user.name}</strong>{#if user.guest}<span class="ml-2 text-xs text-dim">{t('users.guest')}</span>{/if}
+		{#if i === 0}<strong>{user.name}</strong>{#if user.guest}<span class="ml-2 text-xs text-dim">{t('users.guest')}</span>{/if}{#if user.job_title || user.phone}<span class="block text-xs text-dim">{[user.job_title, user.phone].filter(Boolean).join(' · ')}</span>{/if}
 		{:else if i === 1}{user.email}
 		{:else if i === 2}<span class="capitalize">{user.role}</span>
+		{:else if i === 3 && session.twoStep}<span class={user.mfa ? 'text-ok' : 'text-warn'}>{t(user.mfa ? 'users.mfaOn' : 'users.mfaOff')}</span>
 		{:else}<span class="flex flex-wrap items-center justify-end gap-1">
 			{#if user.id === session.user?.id}<span class="text-xs text-dim">{t('users.you')}</span>{/if}
 			<IconButton icon="edit" label={t('action.edit')} onclick={() => open(user)} />
+			{#if session.twoStep && user.mfa && !user.guest && user.id !== session.user?.id}<IconButton icon="restore" label={t('users.mfaReset')} onclick={() => { resetting = user; resetConfirm.open(); }} />{/if}
 			{#if user.id !== session.user?.id}<IconButton icon="trash" label={t(user.guest ? 'users.removeGuest' : 'action.delete')} onclick={() => { removing = user; confirm.open(); }} danger />{/if}
 		</span>{/if}
 	{/snippet}
@@ -174,3 +189,5 @@
 </Modal>
 
 <ConfirmDialog bind:this={confirm} title={t(removing?.guest ? 'users.removeGuest' : 'action.delete')} message={t(removing?.guest ? 'users.removeGuestWarning' : 'confirm.delete', { name: removing?.email ?? '' })} confirmLabel={t(removing?.guest ? 'users.removeGuest' : 'action.delete')} onconfirm={remove} />
+
+<ConfirmDialog bind:this={resetConfirm} title={t('users.mfaReset')} message={t('users.mfaReset.warning', { name: resetting?.email ?? '' })} confirmLabel={t('users.mfaReset')} onconfirm={resetTwoStep} />

@@ -93,6 +93,8 @@ mod tests {
             "lib.rs",
             "license.rs",
             "licenses.rs",
+            // Sign-in work, before the session may reach a tenant; every query names the user.
+            "mfa.rs",
             "notices.rs",
             "notify.rs",
             "oauth.rs",
@@ -100,6 +102,8 @@ mod tests {
             "plan.rs",
             "platform.rs",
             "prices.rs",
+            // A person's own row and sessions; every query names the signed-in user.
+            "profile.rs",
             "prune.rs",
             "reset.rs",
             "scheduler.rs",

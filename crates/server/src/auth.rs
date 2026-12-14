@@ -321,19 +321,54 @@ impl FromRequestParts<AppState> for Auth {
     }
 }
 
-/// Who the session cookie in `headers` belongs to, if it is still valid.
-pub async fn session_user(state: &AppState, headers: &HeaderMap) -> Result<User, Error> {
+/// A session still waiting for its second step, or for one to be set up.
+const PENDING_MINUTES: i32 = 30;
+
+/// A valid session cookie. The first step is proven; the second may not be yet.
+pub struct Session {
+    pub user: User,
+    /// Whether this account has two-step verification turned on.
+    pub has_mfa: bool,
+    verified_at: Option<time::OffsetDateTime>,
+}
+
+impl Session {
+    /// May use the app: the second step is passed, or none is asked for.
+    pub fn complete(&self, state: &AppState) -> bool {
+        if self.has_mfa {
+            self.verified_at.is_some()
+        } else {
+            !state.mfa_required()
+        }
+    }
+}
+
+impl FromRequestParts<AppState> for Session {
+    type Rejection = Error;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Error> {
+        let session = session(state, &parts.headers).await?;
+        crate::tenant::enter(session.user.tenant_id);
+        Ok(session)
+    }
+}
+
+pub async fn session(state: &AppState, headers: &HeaderMap) -> Result<Session, Error> {
     let jar = CookieJar::from_headers(headers);
-    let token = jar
-        .get(COOKIE)
-        .ok_or(Error::Unauthorized)?
-        .value()
-        .to_owned();
-    sqlx::query_as::<_, User>(
+    let hash = token_hash(jar.get(COOKIE).ok_or(Error::Unauthorized)?.value());
+    #[derive(sqlx::FromRow)]
+    struct Row {
+        #[sqlx(flatten)]
+        user: User,
+        has_mfa: bool,
+        verified_at: Option<time::OffsetDateTime>,
+    }
+    let row = sqlx::query_as::<_, Row>(
         // A session in another team carries the role of that membership. Without the
         // membership it is refused, not silently moved.
         "SELECT u.id, u.name, u.email, coalesce(m.role, u.role) AS role,
-                coalesce(m.tenant_id, u.tenant_id) AS tenant_id
+                coalesce(m.tenant_id, u.tenant_id) AS tenant_id,
+                u.mfa_at IS NOT NULL AS has_mfa, s.mfa_at AS verified_at
          FROM sessions s JOIN users u ON u.id = s.user_id
          JOIN tenants home ON home.id = u.tenant_id
          LEFT JOIN memberships m ON m.user_id = u.id AND m.tenant_id = s.tenant_id
@@ -342,10 +377,25 @@ pub async fn session_user(state: &AppState, headers: &HeaderMap) -> Result<User,
            AND (s.tenant_id IS NULL OR m.tenant_id IS NOT NULL)
            AND home.suspended_at IS NULL AND t.suspended_at IS NULL",
     )
-    .bind(token_hash(&token))
+    .bind(&hash)
     .fetch_optional(&state.sys)
     .await?
-    .ok_or(Error::Unauthorized)
+    .ok_or(Error::Unauthorized)?;
+    Ok(Session {
+        user: row.user,
+        has_mfa: row.has_mfa,
+        verified_at: row.verified_at,
+    })
+}
+
+/// The signed-in user behind the session cookie, past every step of signing in.
+pub async fn session_user(state: &AppState, headers: &HeaderMap) -> Result<User, Error> {
+    let session = session(state, headers).await?;
+    if session.complete(state) {
+        Ok(session.user)
+    } else {
+        Err(Error::Unauthorized)
+    }
 }
 
 /// The stored form of the session this browser holds.
@@ -363,21 +413,33 @@ fn session_cookie(state: &AppState, value: String, max_age: time::Duration) -> C
         .build()
 }
 
+/// `verified_at`: when the second step was passed, if it was. Without it the session is
+/// short-lived until it is, whenever the account or the installation asks for one.
 pub(crate) async fn start_session(
     state: &AppState,
     jar: CookieJar,
     user_id: Uuid,
+    verified_at: Option<time::OffsetDateTime>,
 ) -> Result<CookieJar, Error> {
     let token = new_token();
     sqlx::query("DELETE FROM sessions WHERE expires_at <= now()")
         .execute(&state.sys)
         .await?;
-    sqlx::query("INSERT INTO sessions (token_hash, user_id, expires_at) VALUES ($1, $2, now() + make_interval(days => $3))")
-        .bind(token_hash(&token))
-        .bind(user_id)
-        .bind(SESSION_DAYS as i32)
-        .execute(&state.sys)
-        .await?;
+    sqlx::query(
+        "INSERT INTO sessions (token_hash, user_id, mfa_at, expires_at)
+         SELECT $1, id, $3, now() + CASE
+             WHEN $3 IS NULL AND (mfa_at IS NOT NULL OR $4) THEN make_interval(mins => $5)
+             ELSE make_interval(days => $6) END
+         FROM users WHERE id = $2",
+    )
+    .bind(token_hash(&token))
+    .bind(user_id)
+    .bind(verified_at)
+    .bind(state.mfa_required())
+    .bind(PENDING_MINUTES)
+    .bind(SESSION_DAYS as i32)
+    .execute(&state.sys)
+    .await?;
     Ok(jar.add(session_cookie(
         state,
         token,
@@ -389,6 +451,10 @@ pub(crate) async fn start_session(
 pub struct AuthState {
     setup_required: bool,
     user: Option<User>,
+    /// Whether this installation has two-step verification.
+    two_step: bool,
+    /// What a half signed-in browser still has to do: `setup` or `verify`.
+    mfa_step: Option<&'static str>,
     /// Public site key; present when the sign-in form must show the widget.
     turnstile_site_key: Option<String>,
     /// Whether anyone may create their own account (needs `DBM_PUBLIC_URL` and a mail server).
@@ -401,6 +467,11 @@ pub struct AuthState {
     timezone: String,
     /// The language this person chose; none until they do.
     lang: Option<String>,
+    /// Colours chosen on the account; empty until then.
+    appearance: String,
+    accent: String,
+    /// When the picture last changed, so it is fetched only then.
+    avatar: Option<i64>,
     /// Where the terms and privacy policy are: the landing site, when there is one.
     legal_url: Option<String>,
     /// The central sign-in page and the app it leads to; both absent without `DBM_SSO_URL`.
@@ -412,6 +483,8 @@ pub struct AuthState {
 
 pub async fn state(
     State(app): State<AppState>,
+    Ip(ip): Ip,
+    headers: HeaderMap,
     user: Result<Auth, Error>,
 ) -> Result<Json<AuthState>, Error> {
     let user = match user {
@@ -419,37 +492,76 @@ pub async fn state(
         Err(Error::Unauthorized) => None,
         Err(other) => return Err(other),
     };
+    let mfa_step = match &user {
+        Some(_) => None,
+        None => match session(&app, &headers).await {
+            Ok(half) if !half.complete(&app) => Some(if half.has_mfa { "verify" } else { "setup" }),
+            Ok(_) | Err(Error::Unauthorized) => None,
+            Err(other) => return Err(other),
+        },
+    };
     let setup_required = user.is_none()
         && !sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM users)")
             .fetch_one(&app.sys)
             .await?;
     // Self-hosted: no operator console, accounts are made by administrators.
     let (platform_admin, signup) = (false, false);
-    let (timezone, lang): (String, Option<String>) = match &user {
+    let (timezone, lang, appearance, accent, avatar): Preferences = match &user {
         Some(user) => {
-            sqlx::query_as("SELECT timezone, lang FROM users WHERE id = $1")
-                .bind(user.id)
-                .fetch_one(&app.sys)
-                .await?
+            seen(&app, &headers, &ip).await?;
+            sqlx::query_as(
+                "SELECT timezone, lang, appearance, accent,
+                        floor(extract(epoch FROM avatar_at) * 1000)::bigint
+                 FROM users WHERE id = $1",
+            )
+            .bind(user.id)
+            .fetch_one(&app.sys)
+            .await?
         }
-        None => (String::new(), None),
+        None => Default::default(),
     };
     let (sso_url, app_url, providers) = (None, None, Vec::new());
     let turnstile_site_key = app.config.turnstile.as_ref().map(|t| t.site_key.clone());
     Ok(Json(AuthState {
         setup_required,
         user,
+        two_step: app.mfa_required(),
+        mfa_step,
         turnstile_site_key,
         signup_enabled: signup,
         reset_enabled: signup,
         platform_admin,
         timezone,
         lang,
+        appearance,
+        accent,
+        avatar,
         legal_url: legal_url(&app),
         sso_url,
         app_url,
         providers,
     }))
+}
+
+type Preferences = (String, Option<String>, String, String, Option<i64>);
+
+/// Keeps the "where you are signed in" list current. The app asks for its state on every
+/// page, so writing at most every few minutes is enough.
+async fn seen(app: &AppState, headers: &HeaderMap, ip: &str) -> Result<(), Error> {
+    let Some(hash) = session_hash(&CookieJar::from_headers(headers)) else {
+        return Ok(());
+    };
+    sqlx::query(
+        "UPDATE sessions SET seen_at = now(), ip = $2, user_agent = $3
+         WHERE token_hash = $1
+           AND (seen_at IS NULL OR seen_at < now() - interval '5 minutes' OR ip <> $2)",
+    )
+    .bind(hash)
+    .bind(ip)
+    .bind(audit::client_agent())
+    .execute(&app.sys)
+    .await?;
+    Ok(())
 }
 
 fn legal_url(_app: &AppState) -> Option<String> {
@@ -513,7 +625,7 @@ pub async fn setup(
     .await?;
     tx.commit().await?;
 
-    let jar = start_session(&app, jar, user.id).await?;
+    let jar = start_session(&app, jar, user.id, None).await?;
     Ok((jar, Json(user)))
 }
 
@@ -607,7 +719,7 @@ pub async fn login(
             .await?;
     }
     audit::record(&app.sys, Some(&row.user), "login", "web", &ip, true).await?;
-    let jar = start_session(&app, jar, row.user.id).await?;
+    let jar = start_session(&app, jar, row.user.id, None).await?;
     Ok((jar, Json(row.user)))
 }
 
@@ -698,6 +810,13 @@ pub async fn change_password(
         .bind(user.id)
         .execute(&app.sys)
         .await?;
+    // The new session stays as far through sign-in as the one it replaces.
+    let verified_at: Option<time::OffsetDateTime> =
+        sqlx::query_scalar("SELECT mfa_at FROM sessions WHERE token_hash = $1")
+            .bind(session_hash(&jar))
+            .fetch_optional(&app.sys)
+            .await?
+            .flatten();
     sqlx::query("DELETE FROM sessions WHERE user_id = $1")
         .bind(user.id)
         .execute(&app.sys)
@@ -707,7 +826,7 @@ pub async fn change_password(
         .execute(&app.sys)
         .await?;
     audit::record(&app.sys, Some(&user), "update", "own password", &ip, true).await?;
-    let jar = start_session(&app, jar, user.id).await?;
+    let jar = start_session(&app, jar, user.id, verified_at).await?;
     Ok((jar, StatusCode::NO_CONTENT))
 }
 

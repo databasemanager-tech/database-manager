@@ -37,6 +37,11 @@ pub async fn remember_client(request: Request, next: Next) -> Response {
     USER_AGENT.scope(agent, next.run(request)).await
 }
 
+/// What the current caller says it is.
+pub(crate) fn client_agent() -> String {
+    USER_AGENT.try_with(Clone::clone).unwrap_or_default()
+}
+
 /// Never pass secrets in `target`. The line belongs to the account's tenant.
 pub async fn record(
     db: impl PgExecutor<'_>,

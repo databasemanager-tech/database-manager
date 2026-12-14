@@ -14,6 +14,7 @@ mod license;
 mod notices;
 mod notify;
 mod plan;
+mod profile;
 mod prune;
 mod recover;
 mod reports;
@@ -131,6 +132,10 @@ impl AppState {
         }
     }
 
+    fn mfa_required(&self) -> bool {
+        false
+    }
+
     /// Verifies license keys against `public_key` instead of the vendor's (tests).
     pub fn with_license_key(mut self, public_key: &[u8]) -> Self {
         self.license_key = public_key.into();
@@ -181,6 +186,16 @@ pub fn app(state: AppState) -> Router {
         .route("/auth/password", post(auth::change_password))
         .route("/auth/lang", post(auth::set_lang))
         .route("/auth/timezone", post(auth::set_timezone))
+        .route("/auth/profile", get(profile::get).put(profile::update))
+        .route("/auth/look", post(profile::set_look))
+        .route(
+            "/auth/sessions",
+            get(profile::sessions).delete(profile::sign_out_others),
+        )
+        .route(
+            "/auth/sessions/{id}",
+            axum::routing::delete(profile::sign_out),
+        )
         .route("/users", get(users::list).post(users::create))
         .route("/users/{id}", put(users::update).delete(users::remove))
         .route("/agents", get(agents::list))

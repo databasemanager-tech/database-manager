@@ -53,18 +53,22 @@ pub struct Edit {
 }
 
 /// PNG or JPEG by their first bytes, not by what the sender calls them. SVG can hold script.
-fn image(data_url: &str) -> Result<(Vec<u8>, &'static str), Error> {
+pub(crate) fn image(
+    data_url: &str,
+    max: usize,
+    code: &'static str,
+) -> Result<(Vec<u8>, &'static str), Error> {
     let bytes = data_url
         .split_once(";base64,")
         .and_then(|(_, data)| STANDARD.decode(data).ok())
-        .filter(|bytes| bytes.len() <= MAX_LOGO)
-        .ok_or(Error::Invalid("logo"))?;
+        .filter(|bytes| bytes.len() <= max)
+        .ok_or(Error::Invalid(code))?;
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         Ok((bytes, "image/png"))
     } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
         Ok((bytes, "image/jpeg"))
     } else {
-        Err(Error::Invalid("logo"))
+        Err(Error::Invalid(code))
     }
 }
 
@@ -80,7 +84,12 @@ pub async fn put(
         "plan_branding",
     )?;
     let name = named(&body.name, "name")?;
-    let (logo, kind) = body.logo.as_deref().map(image).transpose()?.unzip();
+    let (logo, kind) = body
+        .logo
+        .as_deref()
+        .map(|url| image(url, MAX_LOGO, "logo"))
+        .transpose()?
+        .unzip();
     sqlx::query(
         "INSERT INTO tenant_branding (tenant_id, name, logo, logo_type) VALUES ($1, $2, $3, $4)
          ON CONFLICT (tenant_id) DO UPDATE SET name = excluded.name, updated_at = now(),

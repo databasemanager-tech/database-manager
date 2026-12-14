@@ -40,6 +40,7 @@ Done:
 - [x] PostgreSQL point-in-time recovery
 - [x] REST API tokens and the `dbm` command line
 - [x] Client workspaces and reports with your own name and logo
+- [x] Profiles with photo and preferences, and a list of signed-in devices
 
 Planned:
 

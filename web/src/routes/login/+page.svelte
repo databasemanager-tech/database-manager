@@ -77,14 +77,15 @@
 					challenge = keptChallenge(params);
 					// Without a challenge there is nowhere to go afterwards: start at the app.
 					if (!challenge && !join && !failed && !mailed) return location.replace(`${state.app_url}/login${location.search}`);
-					if (state.user && challenge) return await handOver();
-				} else if (!state.user && !state.setup_required && !join && !failed && !mailed) {
+					if ((state.user || state.mfa_step) && challenge) return await handOver();
+				} else if (!state.user && !state.mfa_step && !state.setup_required && !join && !failed && !mailed) {
 					const query = new URLSearchParams(location.search);
 					query.set('challenge', await ownChallenge());
 					return location.replace(`${state.sso_url}/login?${query}`);
 				}
 			}
 			if (state.user) return void (await goto(home()));
+			if (state.mfa_step) return void (await goto('/mfa'));
 			providers = state.providers;
 			setup = state.setup_required;
 			signupEnabled = state.signup_enabled;

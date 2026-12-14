@@ -1,4 +1,5 @@
 import { request } from './api/http.ts';
+import { session } from './session.svelte.ts';
 import { systemZone } from './zone.ts';
 
 export const appearances = ['system', 'light', 'dark'] as const;
@@ -47,14 +48,38 @@ export function setTimezone(value: string) {
 	});
 }
 
-export function setAppearance(value: Appearance) {
+function showAppearance(value: Appearance) {
 	prefs.appearance = value;
 	document.querySelector<HTMLMetaElement>('meta[name="color-scheme"]')!.content = value === 'system' ? 'light dark' : value;
 	store('color-scheme', value === 'system' ? null : value);
 }
 
-export function setAccent(value: Accent) {
+function showAccent(value: Accent) {
 	prefs.accent = value;
 	document.documentElement.dataset.accent = value;
 	store('accent', value);
+}
+
+/** Takes the colours kept on the account; empty keeps what this browser has. */
+export function applyLook(appearance: Appearance | '', accent: Accent | '') {
+	if (appearance) showAppearance(appearance);
+	if (accent) showAccent(accent);
+}
+
+// Signed out (the sign-in pages), the choice stays in this browser.
+function keep(look: { appearance?: Appearance; accent?: Accent }) {
+	if (!session.user) return;
+	request('POST', '/auth/look', look).catch(() => {
+		/* this browser keeps the choice; the next change saves it again */
+	});
+}
+
+export function setAppearance(value: Appearance) {
+	showAppearance(value);
+	keep({ appearance: value });
+}
+
+export function setAccent(value: Accent) {
+	showAccent(value);
+	keep({ accent: value });
 }
